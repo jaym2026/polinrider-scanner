@@ -28,7 +28,7 @@ import stat
 import subprocess
 import sys
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 HIGH, REVIEW = "high", "review"
 SELF = os.path.realpath(os.path.abspath(__file__))
 try:
@@ -96,6 +96,29 @@ RUNNER_BACKDOOR = re.compile(rb"\bcrontab\b|~/\.ssh/id_|\.aws/credentials|\.git-
                              rb"|\.kube/config|\.docker/config\.json", re.I)
 SELF_HOSTED = re.compile(rb"runs-on:[^\n]*self-hosted", re.I)
 GHOSTACTION_RULES = ("ghostaction-workflow", "ghostaction-runner-backdoor")
+
+# The Python import-time loader (seen November 2026): a module, usually under a utils/ folder
+# and imported from main.py / app.py / cli.py, that takes the newest transaction sent from an
+# Ethereum wallet, decodes the transaction's input as JavaScript and runs it with node. Matched
+# on the wallet, or on the shape (a transaction lookup, its input, a node run), never on the
+# file name: utils/session.py is a common legitimate name, and the loader has used it too.
+# The wallet is written in two parts so this file does not match itself.
+PY_LOADER_WALLETS = (("0x3b1574417524c11a" "7403c4b232cacbb320ccebc6").encode(),)
+PY_TX_LOOKUP = re.compile(rb"eth_getTransactionByHash|getAddressTransactions|eth_getTransaction\b")
+PY_TX_INPUT = re.compile(rb"""\[\s*['"]input['"]\s*\]|\.get\(\s*['"]input['"]""")
+PY_NODE_RUN = re.compile(rb"""['"]node(?:\.exe)?['"]""")
+
+
+def python_loader(data):
+    """-> 'wallet' | 'shape' | None for one .py file's bytes."""
+    if not data:
+        return None
+    if any(w in data.lower() for w in PY_LOADER_WALLETS):
+        return "wallet"
+    if PY_TX_LOOKUP.search(data) and PY_TX_INPUT.search(data) and PY_NODE_RUN.search(data):
+        return "shape"
+    return None
+
 
 # Rule 3: a long line with a long whitespace run followed by code.
 LONG_LINE = 2000
@@ -610,6 +633,16 @@ class RepoScan:
         if not data:
             return
         m = markers_in(data)
+        if ext == ".py":
+            sig = python_loader(data)
+            if sig:
+                what = ("the newest transaction from Ethereum wallet 0x3b15...CEBC6" if sig == "wallet"
+                        else "an Ethereum transaction's input")
+                self.add("python-loader", HIGH, p,
+                         "Python module that runs %s as JavaScript with node when it is imported; "
+                         "remove it and the import lines that load it (such as `import utils.transport` "
+                         "in main.py, app.py or cli.py)" % what)
+                return
         t = hidden_tail(data) if ext in CODE_EXT or ext == "" else None
         if t and EVIL_TAIL.search(t[2]):
             self.add("hidden-code", HIGH, p, "line %d: %d spaces/tabs, then `%s`%s" % (
