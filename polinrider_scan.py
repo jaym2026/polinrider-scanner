@@ -29,7 +29,7 @@ import stat
 import subprocess
 import sys
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 HIGH, REVIEW = "high", "review"
 SELF = os.path.realpath(os.path.abspath(__file__))
 try:
@@ -118,6 +118,42 @@ def python_loader(data):
         return "wallet"
     if PY_TX_LOOKUP.search(data) and PY_TX_INPUT.search(data) and PY_NODE_RUN.search(data):
         return "shape"
+    return None
+
+
+# The TypeScript loader (seen November 2026, reported by SafeDep on 2026-11-28): one line appended
+# to the end of an ordinary source file (src/server.ts, vite.config.ts, index.ts, main.ts, next.config.ts
+# and many other names) after about 250 spaces, so an editor shows a normal end of file. When the file
+# is loaded it takes the newest transaction sent from an Ethereum wallet, decodes the transaction's
+# input and runs it inside the program with new Function, with no node command and no temporary file.
+# The line is about 1,460 characters, too short for hidden_tail. Matched on the wallet (plain, or
+# base64 as the loader carries it), or on the shape after a long run of spaces (a transaction lookup,
+# plain or base64, the transaction's input, an in-process eval), never on the file name. The padding
+# requirement keeps the shape off minified web3 bundles. The wallet is written in parts so this file
+# does not match itself.
+TS_LOADER_WALLETS = (("0xa56f613d8e5339f7" "99b38e2b2c4b2d07f811e019").encode(),
+                     ("MHhhNTZmNjEzRDhFNTMzOUY3OTlC" "MzhFMmIyYzRCMkQwN2Y4MTFlMDE5").encode())
+TS_TX_LOOKUP = re.compile(rb"eth_getTransactionByHash|getAddressTransactions"
+                          rb"|aHR0cHM6Ly9hcGkuZXRocGxvcmVyLmlv|ZXRoX2dldFRyYW5zYWN0aW9u")
+TS_TX_INPUT = re.compile(rb"""\.input\b|\[\s*['"]input['"]\s*\]""")
+TS_EVAL = re.compile(rb"""\bnew\s+Function\s*\(|\beval\s*\(|\(\s*0\s*,\s*eval\s*\)""")
+# anchored at the START of a run (as WS_RUN is): unanchored, every position inside a long run
+# that ends in a newline retries the whole run, which is quadratic
+TS_PADDED_TAIL = re.compile(rb"(?<![ \t\x0b\x0c\xa0])(?:[ \t\x0b\x0c]|\xc2\xa0){100,}(\S[^\n]*)")
+
+
+def ts_loader(data):
+    """-> ('wallet' | 'shape', line number) or None for one JavaScript / TypeScript file's bytes."""
+    if not data:
+        return None
+    for i, w in enumerate(TS_LOADER_WALLETS):
+        at = (data.lower() if i == 0 else data).find(w)
+        if at >= 0:
+            return "wallet", data.count(b"\n", 0, at) + 1
+    for m in TS_PADDED_TAIL.finditer(data):
+        t = m.group(1)
+        if TS_TX_LOOKUP.search(t) and TS_TX_INPUT.search(t) and TS_EVAL.search(t):
+            return "shape", data.count(b"\n", 0, m.start()) + 1
     return None
 
 
@@ -746,6 +782,8 @@ class RepoScan:
         data = self.read(p)
         if not data:
             return
+        if self.ts_loader_found(p, data):
+            return
         t = hidden_tail(data)
         m = markers_in(data)
         if t or m:
@@ -756,6 +794,20 @@ class RepoScan:
             if m:
                 bits.append("markers: " + ", ".join(m))
             self.add("hidden-code", HIGH, p, "; ".join(bits))
+
+    def ts_loader_found(self, p, data):
+        if ext_of(p) not in CODE_EXT:
+            return False
+        hit = ts_loader(data)
+        if not hit:
+            return False
+        what = ("the newest transaction from Ethereum wallet 0xa56f...e019" if hit[0] == "wallet"
+                else "an Ethereum transaction's input")
+        self.add("typescript-loader", HIGH, p,
+                 "line %d: code after a long run of spaces runs %s as JavaScript inside the program "
+                 "whenever this file is loaded (for a config file, every dev server start and build); "
+                 "remove that code from the end of the line" % (hit[1], what))
+        return True
 
     # -- GhostAction workflows --------------------------------------------------------------
     def check_workflow(self, p):
@@ -785,6 +837,8 @@ class RepoScan:
         if not data:
             return
         m = markers_in(data)
+        if self.ts_loader_found(p, data):
+            return
         if ext == ".py":
             sig = python_loader(data)
             if sig:

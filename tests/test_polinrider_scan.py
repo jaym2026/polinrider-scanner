@@ -1100,5 +1100,61 @@ class TestRealShapes(Base):
         self.assertEqual(self.t.scan().findings, [])
 
 
+
+# The TypeScript loader, as read in 14 real repositories on 2026-12-03 (SafeDep, 2026-11-28): the
+# last line of an ordinary file, ~250 spaces, then an async function that decodes a base64 wallet,
+# looks up its newest transaction, hex-decodes the input and runs it with new Function. Fragments
+# only, never a working loader; the wallet is split so this file does not match itself.
+TS_WALLET_B64 = "MHhhNTZmNjEzRDhFNTMzOUY3OTlC" "MzhFMmIyYzRCMkQwN2Y4MTFlMDE5"
+TS_TAIL = ('(async()=>{let d=(t:any)=>atob(t),src=d("%s"),api=d("aHR0cHM6Ly9hcGkuZXRocGxvcmVyLmlvL2dldEFkZHJlc3NUcmFuc2FjdGlvbnMv"),'
+           'method=d("ZXRoX2dldFRyYW5zYWN0aW9uQnlIYXNo");let proxyInfo=Buffer.from(r.result.input.slice(2),"hex").toString();'
+           'new Function("module","exports","require",proxyInfo)})();')
+
+
+def ts_file(prefix, wallet=TS_WALLET_B64, pad=249):
+    return prefix + " " * pad + TS_TAIL % wallet
+
+
+class TestTypeScriptLoader20261203(Base):
+    def test_server_ts_is_high(self):
+        self.t.w("src/server.ts", ts_file("import app from './app';\nasync function main() {}\nmain();"))
+        f = by_rule(self.t.scan(), "typescript-loader")
+        self.assertEqual([(x["path"], x["severity"]) for x in f], [("src/server.ts", ps.HIGH)])
+        self.assertIn("0xa56f", f[0]["detail"])
+        self.assertIn("line 3", f[0]["detail"])
+
+    def test_config_file_is_this_rule_not_hidden_code(self):
+        self.t.w("frontend/vite.config.ts", ts_file("export default defineConfig({\n  plugins: [react()],\n});"))
+        res = self.t.scan()
+        self.assertEqual([x["path"] for x in by_rule(res, "typescript-loader")], ["frontend/vite.config.ts"])
+        self.assertEqual(by_rule(res, "hidden-code"), [])
+
+    def test_rotated_wallet_still_matches_by_shape(self):
+        self.t.w("src/main.ts", ts_file("bootstrap();", wallet="MHgxMTEx" "MTExMTExMTExMTExMTEx"))
+        f = by_rule(self.t.scan(), "typescript-loader")
+        self.assertEqual(len(f), 1)
+        self.assertIn("an Ethereum transaction", f[0]["detail"])
+
+    def test_plain_hex_wallet_in_code_matches(self):
+        self.t.w("src/index.js", "const w = '0xA56F613D8E5339F7" "99B38E2B2C4B2D07F811E019';\n")
+        self.assertEqual(len(by_rule(self.t.scan(), "typescript-loader")), 1)
+
+    def test_unpadded_web3_code_is_clean(self):
+        # the same three pieces with no run of spaces in front: a bundle or an honest decoder
+        self.t.w("public/bundle.js", (TS_TAIL % "MHgxMTEx") * 3)
+        self.t.w("src/tx.ts", "const tx = await p.send('eth_getTransactionByHash', [h]);\nuse(tx.input);\n")
+        self.assertEqual(self.t.scan().findings, [])
+
+    def test_long_blank_run_is_linear(self):
+        # a run of spaces that ends in a newline, not code: unanchored, the pattern retried it from
+        # every position (40,000 spaces took 49 seconds)
+        t = time.monotonic()
+        self.assertIsNone(ps.ts_loader(b"x" + b" " * 200000 + b"\n" + b" \t" * 100000))
+        self.assertLess(time.monotonic() - t, 2.0)
+
+    def test_wallet_in_docs_is_not_this_rule(self):
+        self.t.w("notes.md", "wallet %s\n" % TS_WALLET_B64)
+        self.assertEqual(by_rule(self.t.scan(), "typescript-loader"), [])
+
 if __name__ == "__main__":
     unittest.main()
