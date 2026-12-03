@@ -1124,10 +1124,46 @@ class TestTypeScriptLoader20261203(Base):
         self.assertIn("line 3", f[0]["detail"])
 
     def test_config_file_is_this_rule_not_hidden_code(self):
-        self.t.w("frontend/vite.config.ts", ts_file("export default defineConfig({\n  plugins: [react()],\n});"))
+        # a loader line long enough for hidden_tail too: reported once, as this rule
+        self.t.w("frontend/vite.config.ts", ts_file("export default defineConfig({\n  plugins: [react()],\n});", pad=2500))
         res = self.t.scan()
         self.assertEqual([x["path"] for x in by_rule(res, "typescript-loader")], ["frontend/vite.config.ts"])
         self.assertEqual(by_rule(res, "hidden-code"), [])
+
+    def test_a_second_implant_in_the_same_file_is_still_reported(self):
+        self.t.w("src/server.ts", GI + "\n" + ts_file("main();"))
+        self.t.w("vite.config.ts", implant_line(GI, prefix="export default {};") + "\n" + ts_file("foo();"))
+        res = self.t.scan()
+        self.assertEqual(sorted(x["path"] for x in by_rule(res, "typescript-loader")), ["src/server.ts", "vite.config.ts"])
+        self.assertEqual([x["path"] for x in by_rule(res, "marker")], ["src/server.ts"])
+        self.assertEqual([x["path"] for x in by_rule(res, "hidden-code")], ["vite.config.ts"])
+
+    def test_shape_variants_and_line_number(self):
+        rotated = "MHgxMTEx" "MTExMTExMTExMTExMTEx"
+        plain = ts_file("a();\nb();\nc();", wallet=rotated)
+        bare_fn = plain.replace("new Function(", "Function(")
+        shifted = plain.replace('d("ZXRoX2dldFRyYW5zYWN0aW9uQnlIYXNo")',
+                                'd("eyJtZXRob2QiOiJldGhfZ2V0VHJhbnNhY3Rpb25CeUhhc2gi")')   # {"method":"eth_getTransactionByHash"
+        shifted = shifted.replace('"aHR0cHM6Ly9hcGkuZXRocGxvcmVyLmlvL2dldEFkZHJlc3NUcmFuc2FjdGlvbnMv"', '"eA=="')
+        after_accent = "// voil\u00e0" + plain.split("c();", 1)[1]
+        for name, body in (("plain.ts", plain), ("bare.ts", bare_fn), ("shifted.ts", shifted), ("accent.ts", after_accent)):
+            self.t.w("src/" + name, body)
+        f = {x["path"]: x["detail"] for x in by_rule(self.t.scan(), "typescript-loader")}
+        self.assertEqual(sorted(f), ["src/accent.ts", "src/bare.ts", "src/plain.ts", "src/shifted.ts"])
+        self.assertTrue(f["src/plain.ts"].startswith("line 3:"))
+        self.assertTrue(f["src/accent.ts"].startswith("line 1:"))
+
+    def test_a_wallet_on_an_unpadded_line_is_worded_as_a_wallet(self):
+        self.t.w("src/a.ts", "// see 0xa56f613d8e5339f7" "99b38e2b2c4b2d07f811e019\nx();\n")
+        (f,) = by_rule(self.t.scan(), "typescript-loader")
+        self.assertTrue(f["detail"].startswith("line 1 names the Ethereum wallet"))
+        self.assertNotIn("remove that code from the end of the line", f["detail"])
+
+    def test_a_file_over_the_cap_gives_no_false_line_number(self):
+        self.t.w("src/index.js", "x();\n" * 400000 + ts_file("main();"))
+        res = ps.RepoScan(self.t.root, set(ps.DEFAULT_SKIP_DIRS), [], 1 << 20).run()
+        (f,) = by_rule(res, "typescript-loader")
+        self.assertTrue(f["detail"].startswith("near the end of the file"))
 
     def test_rotated_wallet_still_matches_by_shape(self):
         self.t.w("src/main.ts", ts_file("bootstrap();", wallet="MHgxMTEx" "MTExMTExMTExMTExMTEx"))
@@ -1152,8 +1188,10 @@ class TestTypeScriptLoader20261203(Base):
         self.assertIsNone(ps.ts_loader(b"x" + b" " * 200000 + b"\n" + b" \t" * 100000))
         self.assertLess(time.monotonic() - t, 2.0)
 
-    def test_wallet_in_docs_is_not_this_rule(self):
-        self.t.w("notes.md", "wallet %s\n" % TS_WALLET_B64)
+    def test_wallet_outside_code_is_not_this_rule(self):
+        # a JSON or shell file is read for markers, never for this rule
+        self.t.w("iocs.json", '{"wallet": "%s"}' % TS_WALLET_B64)
+        self.t.w("check.sh", "grep -r %s .\n" % TS_WALLET_B64)
         self.assertEqual(by_rule(self.t.scan(), "typescript-loader"), [])
 
 if __name__ == "__main__":

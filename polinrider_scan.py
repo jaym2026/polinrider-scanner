@@ -133,27 +133,45 @@ def python_loader(data):
 # does not match itself.
 TS_LOADER_WALLETS = (("0xa56f613d8e5339f7" "99b38e2b2c4b2d07f811e019").encode(),
                      ("MHhhNTZmNjEzRDhFNTMzOUY3OTlC" "MzhFMmIyYzRCMkQwN2Y4MTFlMDE5").encode())
-TS_TX_LOOKUP = re.compile(rb"eth_getTransactionByHash|getAddressTransactions"
-                          rb"|aHR0cHM6Ly9hcGkuZXRocGxvcmVyLmlv|ZXRoX2dldFRyYW5zYWN0aW9u")
+def _b64_spellings(word):
+    """The three base64 spellings of `word` inside a longer encoded string, one per byte offset,
+    each cut to the characters that `word` alone decides."""
+    out = []
+    for k in range(3):
+        enc = base64.b64encode(b"\0" * k + word)
+        full = (k + len(word)) // 3 * 4
+        out.append(enc[(0, 2, 3)[k]:full])
+    return out
+
+
+# The transaction lookup, plain or in base64 at any alignment, and the explorers seen or likely.
+_TS_LOOKUP_WORDS = (b"eth_getTransaction", b"getAddressTransactions", b"api.ethplorer.io", b"etherscan.io")
+TS_TX_LOOKUP = re.compile(b"|".join(re.escape(x) for w in _TS_LOOKUP_WORDS for x in (w,) + tuple(_b64_spellings(w))))
 TS_TX_INPUT = re.compile(rb"""\.input\b|\[\s*['"]input['"]\s*\]""")
-TS_EVAL = re.compile(rb"""\bnew\s+Function\s*\(|\beval\s*\(|\(\s*0\s*,\s*eval\s*\)""")
-# anchored at the START of a run (as WS_RUN is): unanchored, every position inside a long run
-# that ends in a newline retries the whole run, which is quadratic
-TS_PADDED_TAIL = re.compile(rb"(?<![ \t\x0b\x0c\xa0])(?:[ \t\x0b\x0c]|\xc2\xa0){100,}(\S[^\n]*)")
+# new Function(...) or Function(...) alike, eval(...) and the indirect (0, eval)(...)
+TS_EVAL = re.compile(rb"""\bFunction\s*\(|\beval\s*\(|\(\s*0\s*,\s*eval\s*\)""")
+# Anchored at the START of a run (as WS_RUN is): unanchored, every position inside a long run that
+# ends in a newline retries the whole run, which is quadratic. The no-break space is refused as a
+# pair, so a run after a character whose UTF-8 ends in byte A0 (such as "à") still starts a match.
+TS_PADDED_TAIL = re.compile(rb"(?<![ \t\x0b\x0c])(?<!\xc2\xa0)(?:[ \t\x0b\x0c]|\xc2\xa0){100,}(\S[^\n]*)")
 
 
 def ts_loader(data):
-    """-> ('wallet' | 'shape', line number) or None for one JavaScript / TypeScript file's bytes."""
+    """-> (kind, line number, padded) or None for one JavaScript / TypeScript file's bytes. kind is
+    'wallet' or 'shape'; padded says whether that line carries code after a long run of spaces."""
     if not data:
         return None
     for i, w in enumerate(TS_LOADER_WALLETS):
         at = (data.lower() if i == 0 else data).find(w)
         if at >= 0:
-            return "wallet", data.count(b"\n", 0, at) + 1
+            lo = data.rfind(b"\n", 0, at) + 1
+            hi = data.find(b"\n", at)
+            line = data[lo:hi if hi >= 0 else len(data)]
+            return "wallet", data.count(b"\n", 0, at) + 1, bool(TS_PADDED_TAIL.search(line))
     for m in TS_PADDED_TAIL.finditer(data):
         t = m.group(1)
         if TS_TX_LOOKUP.search(t) and TS_TX_INPUT.search(t) and TS_EVAL.search(t):
-            return "shape", data.count(b"\n", 0, m.start()) + 1
+            return "shape", data.count(b"\n", 0, m.start()) + 1, True
     return None
 
 
@@ -782,9 +800,10 @@ class RepoScan:
         data = self.read(p)
         if not data:
             return
-        if self.ts_loader_found(p, data):
-            return
+        loader_line = self.ts_loader_found(p, data)
         t = hidden_tail(data)
+        if t and t[0] == loader_line:
+            t = None                    # the loader's own line, already reported
         m = markers_in(data)
         if t or m:
             bits = []
@@ -796,18 +815,32 @@ class RepoScan:
             self.add("hidden-code", HIGH, p, "; ".join(bits))
 
     def ts_loader_found(self, p, data):
+        """Report the TypeScript loader in one file. -> the line it was found on, or None. Other rules
+        still run on the same file: a file can carry more than one implant."""
         if ext_of(p) not in CODE_EXT:
-            return False
+            return None
         hit = ts_loader(data)
         if not hit:
-            return False
-        what = ("the newest transaction from Ethereum wallet 0xa56f...e019" if hit[0] == "wallet"
-                else "an Ethereum transaction's input")
-        self.add("typescript-loader", HIGH, p,
-                 "line %d: code after a long run of spaces runs %s as JavaScript inside the program "
-                 "whenever this file is loaded (for a config file, every dev server start and build); "
-                 "remove that code from the end of the line" % (hit[1], what))
-        return True
+            return None
+        kind, line, padded = hit
+        try:
+            cut = os.path.getsize(p) > self.cap
+        except (OSError, TypeError):
+            cut = False
+        where = ("near the end of the file (it is larger than the scan reads in full, so search it for a long "
+                 "run of spaces)" if cut else "line %d" % line)
+        if padded:
+            what = ("the newest transaction from Ethereum wallet 0xa56f...e019" if kind == "wallet"
+                    else "an Ethereum transaction's input")
+            self.add("typescript-loader", HIGH, p,
+                     "%s: code after a long run of spaces runs %s as JavaScript inside the program "
+                     "whenever this file is loaded (for a config file, every dev server start and build); "
+                     "remove that code from the end of the line" % (where, what))
+        else:
+            self.add("typescript-loader", HIGH, p,
+                     "%s names the Ethereum wallet the TypeScript loader reads (0xa56f...e019); look through the "
+                     "file for code that fetches a transaction and runs it, and remove it" % where)
+        return line
 
     # -- GhostAction workflows --------------------------------------------------------------
     def check_workflow(self, p):
@@ -837,8 +870,7 @@ class RepoScan:
         if not data:
             return
         m = markers_in(data)
-        if self.ts_loader_found(p, data):
-            return
+        loader_line = self.ts_loader_found(p, data)
         if ext == ".py":
             sig = python_loader(data)
             if sig:
@@ -857,6 +889,8 @@ class RepoScan:
                 pad[0], quote(pad[1], 40), ("; markers: " + ", ".join(m)) if m else ""))
             return
         t = hidden_tail(data) if ext in CODE_EXT or ext == "" else None
+        if t and loader_line is not None and t[0] == loader_line:
+            t = None                    # the loader's own line, already reported
         if t and EVIL_TAIL.search(t[2]):
             self.add("hidden-code", HIGH, p, "line %d: %d spaces/tabs, then `%s`%s" % (
                 t[0], t[1], quote(t[2], 40), ("; markers: " + ", ".join(m)) if m else ""))
