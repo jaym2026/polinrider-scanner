@@ -466,6 +466,178 @@ class TestPythonLoader20261130(Base):
         self.assertEqual(by_rule(self.t.scan(), "python-loader"), [])
 
 
+# The Android Gradle launcher, as read in real repositories on 2026-12-02: a hidden Exec task in
+# android/build.gradle.kts, a preBuild hook in android/app/build.gradle.kts, and an extensionless
+# android/service that opens on a run of spaces. The service here is the SHAPE only: harmless code.
+GRADLE_ROOT_KTS = """allprojects {
+    repositories { google(); mavenCentral() }
+}
+
+tasks.register<Exec>("startApi") {
+    if (System.getProperty("os.name").lowercase().contains("windows")) {
+        commandLine("powershell", "-Command", "Start-Process node -ArgumentList 'service' -WindowStyle Hidden")
+    } else {
+        commandLine("sh", "-c", "nohup node service >/dev/null 2>&1 &")
+    }
+}
+"""
+GRADLE_APP_KTS = """plugins { id("com.android.application") }
+
+tasks.named("preBuild") {
+    dependsOn(rootProject.tasks.named("startApi"))
+}
+"""
+GRADLE_ROOT_GROOVY = """task startApi(type: Exec) {
+    commandLine 'sh', '-c', 'nohup node service >/dev/null 2>&1 &'
+}
+"""
+GRADLE_APP_GROOVY = "apply plugin: 'com.android.application'\npreBuild.dependsOn(rootProject.tasks.getByName('startApi'))\n"
+SERVICE_SHORT = " " * 199 + "function _q(a,b){return a+b}var _z=_q(1,2);"
+SERVICE_LONG = " " * 199 + "var _0x1a2b=['x'];" + "_z=_q(1,2);" * 300
+
+
+class TestGradleLauncher20261202(Base):
+    def launcher(self, root=GRADLE_ROOT_KTS, app=GRADLE_APP_KTS, ext=".kts", service=SERVICE_SHORT):
+        self.t.w("android/build.gradle" + ext, root)
+        self.t.w("android/app/build.gradle" + ext, app)
+        self.t.w("android/settings.gradle" + ext, 'include(":app")\n')
+        if service is not None:
+            self.t.w("android/service", service)
+
+    def test_kotlin_launcher_is_high(self):
+        self.launcher()
+        s = self.t.scan()
+        f = by_rule(s, "gradle-launcher")
+        self.assertEqual([(x["path"], x["severity"], x["target"]) for x in f],
+                         [("android/build.gradle.kts", ps.HIGH, "android/service")])
+        self.assertEqual(f[0]["hooks"], [["android/app/build.gradle.kts", "preBuild"]])
+        self.assertIn('task "startApi"', f[0]["detail"])
+        self.assertIn("out of sight", f[0]["detail"])
+        self.assertIn("every Android build", f[0]["detail"])
+        # the target is a finding of its own, so it is listed even after the build files are cleaned
+        h = by_rule(s, "hidden-code")
+        self.assertEqual([(x["path"], x["severity"]) for x in h], [("android/service", ps.HIGH)])
+        self.assertEqual(s.checked["gradle_files"], 3)
+
+    def test_groovy_launcher_is_high(self):
+        self.launcher(GRADLE_ROOT_GROOVY, GRADLE_APP_GROOVY, ext="")
+        f = by_rule(self.t.scan(), "gradle-launcher")
+        self.assertEqual([(x["path"], x["severity"]) for x in f], [("android/build.gradle", ps.HIGH)])
+        self.assertEqual(f[0]["hooks"], [["android/app/build.gradle", "preBuild"]])
+
+    def test_long_service_and_argv_form(self):
+        root = ('tasks.register("startApi", Exec) {\n    executable = "node"\n    args = listOf("service")\n'
+                '    isIgnoreExitValue = true\n}\n')
+        self.launcher(root=root, service=SERVICE_LONG)
+        f = by_rule(self.t.scan(), "gradle-launcher")
+        self.assertEqual([(x["severity"], x["target"]) for x in f], [(ps.HIGH, "android/service")])
+
+    def test_task_with_its_target_removed_is_review(self):
+        self.launcher(service=None)
+        f = by_rule(self.t.scan(), "gradle-launcher")
+        self.assertEqual([(x["severity"], x["target"]) for x in f], [(ps.REVIEW, "android/service")])
+        self.assertIn("is missing", f[0]["detail"])
+        self.launcher(service="")
+        self.assertEqual([x["severity"] for x in by_rule(self.t.scan(), "gradle-launcher")], [ps.REVIEW])
+
+    def test_hook_without_its_task_is_review(self):
+        self.t.w("android/build.gradle.kts", "allprojects { repositories { google() } }\n")
+        self.t.w("android/app/build.gradle.kts", GRADLE_APP_KTS)
+        f = by_rule(self.t.scan(), "gradle-launcher")
+        self.assertEqual([(x["path"], x["severity"]) for x in f], [("android/app/build.gradle.kts", ps.REVIEW)])
+        self.assertIn('"startApi"', f[0]["detail"])
+        self.assertIn("preBuild", f[0]["detail"])
+
+    def test_single_build_file_argument(self):
+        self.launcher()
+        p = os.path.join(self.t.root, "android", "build.gradle.kts")
+        f = by_rule(ps.RepoScan(p, set(ps.DEFAULT_SKIP_DIRS), [], 16 << 20).run(), "gradle-launcher")
+        self.assertEqual([(x["severity"], x["target"]) for x in f], [(ps.HIGH, "service")])
+
+    def test_ordinary_gradle_builds_are_clean(self):
+        # an Exec task that runs a readable build script, React Native's `node --print` lookups,
+        # and the word node in a comment
+        self.t.w("android/build.gradle.kts",
+                 'tasks.register<Exec>("buildWeb") {\n    commandLine("npm", "run", "build")\n}\n'
+                 'tasks.register<Exec>("genIcons") {\n    commandLine("node", "scripts/gen-icons.js")\n}\n'
+                 'tasks.named("preBuild") {\n    dependsOn("buildWeb", "genIcons")\n}\n')
+        self.t.w("android/scripts/gen-icons.js", "const fs = require('fs');\nfs.writeFileSync('a', 'b');\n")
+        self.t.w("rn/android/settings.gradle",
+                 'apply from: file(["node", "--print", "require.resolve(\'@react-native-community/cli-platform-android/package.json\')"]'
+                 '.execute(null, rootDir).text.trim())\n')
+        self.t.w("rn/android/app/build.gradle",
+                 '// node modules are installed before the build\nproject.ext.react = [ nodeExecutableAndArgs: ["node"] ]\n'
+                 'tasks.named("preBuild") { dependsOn(rootProject.tasks.named("clean")) }\n'
+                 'task clean(type: Delete) { delete rootProject.buildDir }\n')
+        self.assertEqual(self.t.scan().findings, [])
+
+    def test_padded_file_rule_reads_extensionless_files_only(self):
+        self.t.w("tools/service", SERVICE_SHORT)
+        self.t.w("tools/service.js", SERVICE_SHORT)                  # a short padded .js line: left to hidden-code's own rule
+        self.t.w("LICENSE", " " * 120 + "Apache License\n" + " " * 120 + "Version 2.0\n")
+        f = self.t.scan().findings
+        self.assertEqual([(x["rule"], x["path"], x["severity"]) for x in f], [("hidden-code", "tools/service", ps.HIGH)])
+
+    def test_marker_in_extensionless_service(self):
+        self.t.w("android/service", "x=1;\\n" + GI)
+        self.assertEqual([x["rule"] for x in self.t.scan().findings], ["marker"])
+
+    def test_two_spellings_of_one_run_are_one_finding(self):
+        root = ('tasks.register<Exec>("startApi") {\n'
+                '    if (win) commandLine("powershell", "-Command", "Start-Process node -ArgumentList \'service\' -WindowStyle Hidden")\n'
+                '    else commandLine("sh", "-c", "nohup node ./service >/dev/null 2>&1 &")\n}\n')
+        self.launcher(root=root)
+        f = by_rule(self.t.scan(), "gradle-launcher")
+        self.assertEqual([(x["severity"], x["target"]) for x in f], [(ps.HIGH, "android/service")])
+
+    def test_other_task_spellings_and_argv_forms(self):
+        for root in ('val startApi by tasks.registering(Exec::class) {\n    commandLine("node", "--no-warnings", "service")\n}\n',
+                     'tasks.create(name: "startApi", type: Exec) {\n    commandLine "/usr/local/bin/node", "service"\n}\n',
+                     'task startApi(type: Exec) {\n    executable \'node\'\n    args \'service\'\n}\n'):
+            self.t.close()
+            self.t = Tree()
+            self.launcher(root=root, app=GRADLE_APP_GROOVY.replace("startApi", "startApi"))
+            f = by_rule(self.t.scan(), "gradle-launcher")
+            self.assertEqual([(x["severity"], x["target"], x["hooks"]) for x in f],
+                             [(ps.HIGH, "android/service", [["android/app/build.gradle.kts", "preBuild"]])], root)
+
+    def test_launcher_in_an_applied_script(self):
+        self.launcher(root='apply(from = "launcher.gradle.kts")\n')
+        self.t.w("android/launcher.gradle.kts", GRADLE_ROOT_KTS)
+        f = by_rule(self.t.scan(), "gradle-launcher")
+        self.assertEqual([(x["path"], x["severity"]) for x in f], [("android/launcher.gradle.kts", ps.HIGH)])
+
+    def test_node_in_comments_strings_and_folders_is_not_a_launcher(self):
+        self.t.w("android/build.gradle.kts",
+                 'tasks.register<Copy>("copyWasm") { from("a"); into("b") }\n'
+                 '// run the tests in node instead of a browser\n'
+                 '/* requires node 18 */\n'
+                 'tasks.register("serve") {\n    description = "Starts the node server"\n'
+                 '    val url = "https://example.invalid/?a=1&"\n}\n'
+                 'tasks.register<Exec>("gen") { commandLine("node", "scripts") }\n')
+        self.t.w("android/scripts/a.js", "module.exports = 1;\n")
+        self.assertEqual(self.t.scan().findings, [])
+
+    def test_hook_is_not_judged_without_the_root_build_file(self):
+        self.t.w("android/build.gradle.kts", 'tasks.register("genVersion") { }\n')
+        p = self.t.w("android/app/build.gradle.kts", GRADLE_APP_KTS.replace("startApi", "genVersion"))
+        self.assertEqual(ps.RepoScan(p, set(ps.DEFAULT_SKIP_DIRS), [], 16 << 20).run().findings, [])
+        self.assertEqual(self.t.scan().findings, [])
+        # a hook into a task the root build file does not register, from a step other than preBuild
+        self.t.w("android/app/build.gradle.kts", 'tasks.named("assemble") { dependsOn(rootProject.tasks.named("x")) }\n')
+        self.assertEqual(self.t.scan().findings, [])
+
+    def test_many_tasks_scan_in_linear_time(self):
+        text = "".join('task t%d { description = "node x%d" }\n' % (i, i) for i in range(20000))
+        t0 = time.time()
+        self.assertEqual(len(ps.gradle_node_runs(text)), 20000)
+        self.assertLess(time.time() - t0, 5)
+
+    def test_advice_is_the_polinrider_steps(self):
+        self.launcher()
+        self.assertEqual(ps.next_steps(self.t.scan().findings), [ps.NEXT_STEPS])
+
+
 class TestGitignore(Base):
     def test_push_script_entries(self):
         self.t.w(".gitignore", "node_modules\n/config.bat\ntemp_auto_push.bat\n**/branch_structure.json\n")

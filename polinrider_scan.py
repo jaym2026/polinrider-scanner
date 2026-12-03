@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """polinrider_scan.py - a static scanner for the PolinRider / Contagious Interview fake-font
-implant, the #ghc2 stealer, and the GhostAction GitHub Actions workflow (including its
-self-hosted runner backdoor).
+implant, the #ghc2 stealer, the GhostAction GitHub Actions workflow (including its
+self-hosted runner backdoor), and the Python and Android Gradle loaders that start it.
 
 It reads files as bytes and matches patterns. It never runs, imports, evaluates or fetches
 anything it finds, and it never starts node or npm: a trojaned npm restarts the backdoor on
@@ -16,6 +16,7 @@ Standard library only. Written for Python 3.7 or newer on Windows, macOS and Lin
 """
 import argparse
 import base64
+import bisect
 import codecs
 import fnmatch
 import getpass
@@ -28,7 +29,7 @@ import stat
 import subprocess
 import sys
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 HIGH, REVIEW = "high", "review"
 SELF = os.path.realpath(os.path.abspath(__file__))
 try:
@@ -117,6 +118,152 @@ def python_loader(data):
         return "wallet"
     if PY_TX_LOOKUP.search(data) and PY_TX_INPUT.search(data) and PY_NODE_RUN.search(data):
         return "shape"
+    return None
+
+
+# The Android Gradle launcher (planted from November 2026, seen in Flutter projects):
+# android/build.gradle(.kts) registers an Exec task (startApi in the copies seen; the name is not
+# the marker) whose commandLine starts `node service` hidden, with PowerShell Start-Process
+# -WindowStyle Hidden on Windows and nohup elsewhere, and android/app/build.gradle(.kts) makes
+# preBuild depend on it, so every Android build starts it. android/service has no extension and
+# holds the loader after a long run of spaces.
+# Every Gradle script: build and settings files, and the scripts they pull in with `apply from`.
+GRADLE_FILE = re.compile(r"\.gradle(?:\.kts)?$")
+GRADLE_TASK = re.compile(
+    r"""(?:\btasks\s*\.\s*(?:register|create|maybeCreate)\s*(?:<\s*[\w.]+\s*>)?\s*\(\s*(?:name\s*[:=]\s*)?["']([\w-]+)["']"""
+    r"""|\btask\s*(?:<\s*[\w.]+\s*>)?\s*\(\s*["']([\w-]+)["']"""
+    r"""|\bval\s+(\w+)\s+by\s+tasks\s*\.\s*(?:registering|creating)\b"""
+    r"""|^[ \t]*task[ \t]+(\w+)\b)""", re.M)
+# node on a file: in a shell string (`nohup node service`), PowerShell
+# (`Start-Process node -ArgumentList 'service'`), or argv form (`commandLine("node", "service")`,
+# also with flags before the file or a full path to node).
+GRADLE_NODE = (
+    re.compile(r"""\bnode(?:\.exe)?['"]?[ \t]+(?:-ArgumentList[ \t]+)?['"]?([\w.\\/][\w.\\/-]*)"""),
+    re.compile(r"""['"](?:[^'"\s]*[/\\])?node(?:\.exe)?['"]\s*,\s*(?:listOf\(\s*|\[\s*)?"""
+               r"""(?:['"]-[^'"\s]*['"]\s*,\s*){0,6}['"]([^'"\s-][^'"\s]*)['"]"""),
+)
+GRADLE_EXECUTABLE_NODE = re.compile(r"""\bexecutable\s*(?:=|\(|[ \t])\s*['"](?:[^'"\s]*[/\\])?node(?:\.exe)?['"]""")
+GRADLE_ARGS = re.compile(r"""\bargs\s*(?:=|\(|[ \t])\s*(?:listOf\(\s*|\[\s*)?(?:['"]-[^'"\s]*['"]\s*,\s*){0,6}['"]([^'"\s-][^'"\s]*)['"]""")
+# read on the line of the node call itself, so a URL or a word elsewhere in the task does not count
+GRADLE_HIDDEN = re.compile(r"""\bnohup\b|-WindowStyle\s+Hidden|\bStart-Process\b|\bstart\s+/b\b|&\s*['")]""", re.I)
+GRADLE_HOOKED = re.compile(r"""\b(?:dependsOn|finalizedBy)\b""")
+GRADLE_HOOK_NAME = re.compile(
+    r"""(?:named|getByName|findByName|getAt)\s*(?:<\s*[\w.]+\s*>)?\s*\(\s*["']([\w-]+)["']\s*\)"""
+    r"""|\b(\w+)\s*\.\s*(?:dependsOn|finalizedBy)\b|\b(\w+)\s*\{""")
+# a build step that wires a task in from the root project: `dependsOn(rootProject.tasks.named("x"))`
+GRADLE_ROOT_HOOK = re.compile(
+    r"""\b(?:dependsOn|finalizedBy)\b[^\n]{0,80}?\brootProject\s*\.\s*tasks\s*(?:\.\s*(?:named|getByName|findByName)\s*"""
+    r"""(?:<\s*[\w.]+\s*>)?\s*\(\s*|\[\s*)["']([\w-]+)["']""")
+# Gradle text kept for the end-of-walk check; a larger build file is read for markers only.
+GRADLE_KEEP = 2 << 20
+# A file that OPENS on a run of 100+ spaces or tabs before any code: the Gradle launcher's target,
+# which can be shorter than the 2,000 characters the long-line rule needs.
+LEADING_PAD = re.compile(rb"\A(?:\xef\xbb\xbf)?(?:[ \t\x0b\x0c]|\xc2\xa0){100,}(?=[\x21-\x7e])")
+
+
+def strip_comments(t):
+    """Kotlin / Groovy / Java comments -> spaces (same length, newlines kept), strings left alone,
+    so a `node <word>` in a comment is not read as a command."""
+    out, i, n, q = [], 0, len(t), None
+    while i < n:
+        c = t[i]
+        if q:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(t[i + 1])
+                i += 1
+            elif c == q or c == "\n":
+                q = None
+        elif c in "\"'":
+            q = c
+            out.append(c)
+        elif t.startswith("//", i):
+            j = t.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+            continue
+        elif t.startswith("/*", i):
+            j = t.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(re.sub(r"[^\n]", " ", t[i:j]))
+            i = j
+            continue
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def gradle_node_runs(text):
+    """Every place a Gradle build file runs node on a file.
+    -> [(task or None, target as written, hidden_launch)]. `task` is the task registered most
+    recently above the call (None above every task); `hidden_launch` is True when the line that
+    runs node backgrounds or hides the process."""
+    text = strip_comments(text)
+    tasks = [(m.start(), next(g for g in m.groups() if g)) for m in GRADLE_TASK.finditer(text)]
+    starts = [at for at, _n in tasks]
+
+    def owner(pos):
+        i = bisect.bisect_right(starts, pos) - 1
+        if i < 0:
+            return None, text[:starts[0]] if starts else text
+        return tasks[i][1], text[starts[i]: starts[i + 1] if i + 1 < len(starts) else len(text)]
+
+    def line_of(pos):
+        a = text.rfind("\n", 0, pos) + 1
+        b = text.find("\n", pos)
+        return text[a: b if b != -1 else len(text)]
+
+    hits = [(m.start(), m.group(1)) for rx in GRADLE_NODE for m in rx.finditer(text)]
+    for m in GRADLE_EXECUTABLE_NODE.finditer(text):
+        a = GRADLE_ARGS.search(owner(m.start())[1])
+        if a:
+            hits.append((m.start(), a.group(1)))
+    out, seen = [], set()
+    for pos, target in sorted(hits):
+        target = target.rstrip(".").replace("\\", "/")
+        if not target or target.startswith("-"):
+            continue
+        name = owner(pos)[0]
+        hidden = bool(GRADLE_HIDDEN.search(line_of(pos)))
+        if (name, target) in seen:
+            if hidden:  # the same run written twice (Windows and elsewhere): keep the hidden reading
+                out = [(n, t, h or (n == name and t == target)) for n, t, h in out]
+            continue
+        seen.add((name, target))
+        out.append((name, target, hidden))
+    return out
+
+
+def gradle_hooks(text, task_names):
+    """Build steps that pull one of `task_names` in. -> [(hook, task)], hook '?' when unnamed."""
+    out = []
+    for m in GRADLE_HOOKED.finditer(text):
+        line_end = text.find("\n", m.end())
+        arg = text[m.end(): line_end if line_end != -1 else len(text)]
+        for n in task_names:
+            if not re.search(r"""["']%s["']|\b%s\b""" % (re.escape(n), re.escape(n)), arg):
+                continue
+            hook = "?"
+            for h in GRADLE_HOOK_NAME.finditer(text[max(0, m.start() - 300): m.end()]):
+                cand = next((g for g in h.groups() if g), None)
+                if cand and cand not in ("tasks", "it", "project", "rootProject", n):
+                    hook = cand
+            if (hook, n) not in out:
+                out.append((hook, n))
+    return out
+
+
+def padded_code(data):
+    """-> (pad length, the code after it) when a file opens on 100+ whitespace characters followed
+    by JavaScript or implant-like code, else None."""
+    m = LEADING_PAD.match(data or b"")
+    if not m:
+        return None
+    rest = data[m.end():m.end() + 4096]
+    if JS_START.match(rest) or EVIL_TAIL.search(rest[:200]) or OBFUSCATED.search(rest):
+        return m.end(), rest[:200]
     return None
 
 
@@ -401,8 +548,9 @@ class RepoScan:
         self.cap = cap
         self.findings = []
         self.checked = {"files": 0, "font_like_files": 0, "task_files": 0, "package_json": 0,
-                        "gitignore": 0, "config_files": 0, "code_files": 0, "workflow_files": 0, "unreadable": 0,
-                        "truncated": 0}
+                        "gitignore": 0, "config_files": 0, "code_files": 0, "workflow_files": 0, "gradle_files": 0,
+                        "unreadable": 0, "truncated": 0}
+        self.gradle = {}  # Gradle build file -> its text, judged together once the walk is done
 
     # -- plumbing ---------------------------------------------------------------------------
     def rel(self, p):
@@ -463,6 +611,7 @@ class RepoScan:
     def run(self):
         if self.single:
             self.scan_file(self.single)
+            self.check_gradle()
             return self
         for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False, onerror=self.walk_error):
             dirnames[:] = sorted(d for d in dirnames
@@ -479,6 +628,7 @@ class RepoScan:
                 if os.path.realpath(p) == SELF or self.is_self_copy(p):
                     continue
                 self.scan_file(p)
+        self.check_gradle()
         return self
 
     @staticmethod
@@ -497,6 +647,8 @@ class RepoScan:
         parent = os.path.basename(os.path.dirname(p))
         if WORKFLOW_PATH.search(os.path.abspath(p).replace(os.sep, "/")):
             self.check_workflow(p)
+        elif GRADLE_FILE.search(name):
+            self.read_gradle(p)
         elif name == "tasks.json" and parent == ".vscode":
             self.check_tasks(p, os.path.dirname(os.path.dirname(p)))
         elif name.endswith(".code-workspace"):
@@ -643,6 +795,13 @@ class RepoScan:
                          "remove it and the import lines that load it (such as `import utils.transport` "
                          "in main.py, app.py or cli.py)" % what)
                 return
+        pad = padded_code(data) if ext == "" else None
+        if pad:
+            # a file with no extension that opens on a long run of spaces and then code: the shape of
+            # the Gradle launcher's android/service, at any length
+            self.add("hidden-code", HIGH, p, "a file with no extension opens on %d spaces/tabs, then `%s`%s" % (
+                pad[0], quote(pad[1], 40), ("; markers: " + ", ".join(m)) if m else ""))
+            return
         t = hidden_tail(data) if ext in CODE_EXT or ext == "" else None
         if t and EVIL_TAIL.search(t[2]):
             self.add("hidden-code", HIGH, p, "line %d: %d spaces/tabs, then `%s`%s" % (
@@ -652,6 +811,133 @@ class RepoScan:
         elif t:
             self.add("hidden-code", REVIEW, p, "line %d: %d spaces/tabs, then `%s` (check by hand)" % (
                 t[0], t[1], quote(t[2], 40)))
+
+    # -- Android Gradle launcher ---------------------------------------------------------
+    def read_gradle(self, p):
+        self.checked["gradle_files"] += 1
+        data = self.read(p)
+        if not data:
+            return
+        if len(data) <= GRADLE_KEEP:
+            self.gradle[p] = strip_comments(decode_text(data))
+        m = markers_in(data)
+        if m:
+            self.add("marker", HIGH, p, "campaign markers: " + ", ".join(m))
+
+    def gradle_target(self, tp):
+        """-> (state, description) for a file a Gradle task runs with node. state is live (it holds
+        hidden code), plain, empty, missing or unreadable."""
+        if not self.exists(tp):
+            return "missing", "is missing"
+        data = self.read(tp) if self.isfile(tp) else None
+        if data is None:
+            return ("folder", "is a folder") if os.path.isdir(tp) else ("unreadable", "could not be read")
+        if not data.strip():
+            return "empty", "is empty" if not data else "holds only whitespace"
+        ext = ext_of(tp)
+        pad = padded_code(data)
+        cls, facts = classify(data, ext)
+        if not facts.get("tail"):
+            t = hidden_tail(data, min_line=0)
+            if t:
+                facts["tail"] = {"line": t[0], "run": t[1], "code": quote(t[2], 40)}
+        if pad:
+            return "live", "opens on %d spaces/tabs, then `%s`%s" % (
+                pad[0], quote(pad[1], 40), ("; markers: " + ", ".join(facts["markers"])) if facts.get("markers") else "")
+        if facts.get("tail") or facts.get("markers") or (ext == "" and cls == "text_obfuscated"):
+            return "live", describe(cls, facts)
+        return "plain", describe(cls, facts)
+
+    def check_gradle(self):
+        """A Gradle build file that runs `node <file>` from a task, judged by what that file holds,
+        with the build steps (preBuild) that pull the task into every build. Runs once after the
+        walk, because the task and its hook sit in two different build files."""
+        if not self.gradle:
+            return
+        roots = sorted({os.path.dirname(g) for g in self.gradle if os.path.basename(g).startswith("settings.gradle")},
+                       key=lambda d: -len(d))
+        registered = set()
+        for text in self.gradle.values():
+            registered.update(next(g for g in m.groups() if g) for m in GRADLE_TASK.finditer(text))
+        found, seen = [], set()
+        for g in sorted(self.gradle):
+            text = self.gradle[g]
+            gdir = os.path.dirname(g)
+            root = next((d for d in roots if gdir == d or gdir.startswith(d + os.sep)), self.root)
+            for task, target, hidden in gradle_node_runs(text):
+                cands = []
+                for base in (gdir, root, self.root):
+                    tp = self._resolve(base, target)
+                    if tp and tp not in cands:
+                        cands.append(tp)
+                if not cands:
+                    continue
+                tp = next((c for c in cands if self.exists(c)), cands[0])
+                if (g, task, tp) in seen:
+                    continue
+                seen.add((g, task, tp))
+                state, what = self.gradle_target(tp)
+                no_ext = ext_of(tp) == ""
+                if state == "live":
+                    sev = HIGH
+                elif state == "plain":
+                    if not (no_ext and hidden):
+                        continue
+                    sev = REVIEW
+                elif hidden and state != "folder":
+                    # the hidden launch with its target removed or emptied; a `node <word>` that
+                    # nothing hides (a description string, say) is not enough
+                    sev = REVIEW
+                else:
+                    continue
+                found.append({"gradle": g, "task": task, "target": tp, "state": state, "what": what,
+                              "hidden": hidden, "sev": sev, "hooks": []})
+        names = sorted({x["task"] for x in found if x["task"]})
+        for g in sorted(self.gradle):
+            for hook, n in gradle_hooks(self.gradle[g], names):
+                for x in found:
+                    if x["task"] == n and (g, hook) not in x["hooks"]:
+                        x["hooks"].append((g, hook))
+        for x in found:
+            run = "task \"%s\" runs" % quote(x["task"], 40) if x["task"] else "runs, while the build is configured,"
+            bits = ["%s `node %s`" % (run, self.rel(x["target"]))]
+            if x["hidden"]:
+                bits[-1] += " in the background, out of sight"
+            bits.append("%s %s" % (self.rel(x["target"]), x["what"]))
+            for hg, hook in x["hooks"]:
+                bits.append("%s in %s depends on it, so %s" % (
+                    "a build step" if hook == "?" else hook, self.rel(hg),
+                    "every Android build starts it" if hook.startswith("pre") or hook in ("assemble", "build")
+                    else "the build starts it"))
+            if x["sev"] == REVIEW:
+                bits.append("check by hand")
+            self.add("gradle-launcher", x["sev"], x["gradle"], "; ".join(bits),
+                     target=self.rel(x["target"]), hooks=[[self.rel(hg), hook] for hg, hook in x["hooks"]])
+        # the hook without its task: preBuild pulling in a root-project task that the root project's
+        # build file, read in this scan, does not register. Not judged on a single file, where the
+        # root build file was not read.
+        if self.single:
+            return
+        builds = {os.path.dirname(g) for g in self.gradle if os.path.basename(g).startswith("build.gradle")}
+        for g in sorted(self.gradle):
+            gdir = os.path.dirname(g)
+            if not any(gdir != d and gdir.startswith(d + os.sep) for d in builds):
+                continue
+            for m in GRADLE_ROOT_HOOK.finditer(self.gradle[g]):
+                n = m.group(1)
+                if n in registered:
+                    continue
+                hook = "a build step"
+                for h in GRADLE_HOOK_NAME.finditer(self.gradle[g][max(0, m.start() - 300): m.start() + 12]):
+                    cand = next((v for v in h.groups() if v), None)
+                    if cand and cand not in ("tasks", "it", "project", "rootProject", n):
+                        hook = cand
+                if not hook.startswith("pre"):
+                    continue
+                self.add("gradle-launcher", REVIEW, g,
+                         "%s depends on the root project's task \"%s\", which no build file in the scanned folder "
+                         "registers: what is left of the launcher once its task is removed, or a task defined "
+                         "elsewhere (check by hand)" % (hook, quote(n, 40)), hooks=[[self.rel(g), hook]])
 
     # -- rule 1: folder-open tasks ---------------------------------------------------------
     def check_tasks(self, p, workspace):
@@ -1279,9 +1565,9 @@ def render_text(mode, roots, findings, checked):
     out = ["polinrider-scan %s, %s scan of %s" % (VERSION, mode, ", ".join(roots))]
     if mode == "repository":
         c = checked
-        out.append("Checked %d files: %d font-like, %d task files, %d package.json, %d .gitignore, %d config, %d workflows, %d other code%s" % (
+        out.append("Checked %d files: %d font-like, %d task files, %d package.json, %d .gitignore, %d config, %d workflows, %d Gradle, %d other code%s" % (
             c["files"], c["font_like_files"], c["task_files"], c["package_json"], c["gitignore"], c["config_files"],
-            c.get("workflow_files", 0), c["code_files"], (", %d unreadable" % c["unreadable"]) if c["unreadable"] else ""))
+            c.get("workflow_files", 0), c.get("gradle_files", 0), c["code_files"], (", %d unreadable" % c["unreadable"]) if c["unreadable"] else ""))
         if c["truncated"]:
             out.append("%d files were larger than --max-file-mb; only their first and last halves of that size were read" % c["truncated"])
     else:
