@@ -29,7 +29,7 @@ import stat
 import subprocess
 import sys
 
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 HIGH, REVIEW = "high", "review"
 SELF = os.path.realpath(os.path.abspath(__file__))
 try:
@@ -1270,7 +1270,7 @@ class MachineScan:
         self.live_checks = live_checks
         self.findings = []
         self.checked = {"npm_cli_copies": [], "npm_shims": [], "app_files": [], "locations": [],
-                        "npm_dirs": [], "apps_checked": [], "app_leftovers": []}
+                        "npm_dirs": [], "apps_checked": [], "app_leftovers": [], "app_packed": []}
         self._app_roots = {}
 
     def add(self, rule, severity, path, detail):
@@ -1429,6 +1429,39 @@ class MachineScan:
             out += [d for d in glob.glob(os.path.join(glob.escape(r), "*", "resources", "app")) if os.path.isdir(d)]
         return list(dict.fromkeys(out))
 
+    def _roots_on_path(self, names):
+        """Install folders of the launchers named here that are on PATH (located, never run).
+        A tarball install can sit anywhere, but its launcher is usually linked onto PATH
+        (/usr/local/bin/antigravity-ide -> /opt/<folder>/antigravity-ide, or <folder>/bin/<name>).
+        Only a folder that looks like an Electron install is kept, so a wrapper script in
+        /usr/bin never turns /usr into an "app folder"."""
+        exts = ("", ".exe", ".cmd") if self.win else ("",)
+        out = []
+        for d in (self.env.get("PATH") or "").split(os.pathsep):
+            if not d:
+                continue
+            for n in names:
+                for x in exts:
+                    cand = os.path.join(d, n + x)
+                    if not os.path.isfile(cand):
+                        continue
+                    r = os.path.realpath(cand)
+                    for root in (os.path.dirname(r), os.path.dirname(os.path.dirname(r))):
+                        if os.path.isdir(os.path.join(root, "resources")) or os.path.isdir(os.path.join(root, "out")) \
+                                or os.path.isdir(os.path.join(root, "Contents", "Resources")):
+                            out.append(root)
+        return list(dict.fromkeys(out))
+
+    @staticmethod
+    def _packed_resources(root):
+        """The resources folder of an Electron app that ships as one app.asar archive and has no
+        resources/app folder (the Antigravity agent app since 2.0), else None. Such an app has
+        none of the loose program files the backdoor patches."""
+        for res in (os.path.join(root, "resources"), os.path.join(root, "Contents", "Resources")):
+            if os.path.isfile(os.path.join(res, "app.asar")) and not os.path.isdir(os.path.join(res, "app")):
+                return res
+        return None
+
     def _app_targets(self):
         """-> list of (app name, file the malware patches)."""
         e, h = self.env, self.home
@@ -1442,7 +1475,10 @@ class MachineScan:
             cursor = [os.path.join(local, "Programs", "cursor"), os.path.join(local, "Programs", "Cursor"),
                       os.path.join(local, "cursor"), os.path.join(local, "Cursor")] + \
                      [os.path.join(p, n) for p in pf for n in ("cursor", "Cursor")]
-            anti = [os.path.join(local, "Programs", "Antigravity")]
+            # Antigravity 1.x: Programs\Antigravity. Since 2.0 (May 2026) the editor is "Antigravity IDE"
+            # (product.json win32DirName) and Programs\Antigravity may hold the agent app instead.
+            anti = [os.path.join(b, n) for b in [os.path.join(local, "Programs")] + pf
+                    for n in ("Antigravity", "Antigravity IDE")]
             discord = []
             for name in ("discord", "Discord", "DiscordPTB", "discordptb", "DiscordCanary", "discordcanary"):
                 base = glob.escape(os.path.join(local, name))
@@ -1458,7 +1494,15 @@ class MachineScan:
                      [self.P("usr", "share", "code"), self.P("usr", "share", "code-insiders"), self.P("opt", "visual-studio-code"),
                       self.P("usr", "lib", "code"), self.P("snap", "code", "current", "usr", "share", "code")]
             cursor = [os.path.join(a, "Cursor.app") for a in apps] + [self.P("usr", "share", "cursor"), self.P("opt", "Cursor"), self.P("opt", "cursor")]
-            anti = [os.path.join(a, "Antigravity.app") for a in apps] + [self.P("usr", "share", "antigravity"), self.P("opt", "Antigravity")]
+            # Antigravity 1.x: Antigravity.app, /usr/share/antigravity (the apt package). Since 2.0 the
+            # editor is "Antigravity IDE.app" on macOS and a tarball ("Antigravity IDE/") on Linux,
+            # and the agent app is Antigravity.app / "Antigravity-x64/".
+            anti = [os.path.join(a, n) for a in apps for n in ("Antigravity.app", "Antigravity IDE.app")] + \
+                   [self.P("usr", "share", n) for n in ("antigravity", "antigravity-ide")] + \
+                   [self.P("opt", n) for n in ("Antigravity", "antigravity", "Antigravity IDE", "antigravity-ide",
+                                               "Antigravity-IDE", "Antigravity-x64")] + \
+                   [self.P("opt", "antigravity-ide", "Antigravity-IDE")] + \
+                   [os.path.join(h, "Applications", n) for n in ("Antigravity IDE", "antigravity-ide", "Antigravity-IDE", "Antigravity-x64")]
             discord = []
             for base in (os.path.join(h, "Library", "Application Support", "discord"), os.path.join(h, ".config", "discord"),
                          self.P("usr", "share", "discord"), self.P("opt", "discord")):
@@ -1469,6 +1513,7 @@ class MachineScan:
             ghd = [os.path.join(a, "GitHub Desktop.app", "Contents", "Resources", "app", "main.js") for a in apps] + \
                   [self.P("usr", "share", "GitHub Desktop", "Contents", "Resources", "app", "main.js"),
                    self.P("usr", "lib", "github-desktop", "resources", "app", "main.js")]
+        anti += [r for r in self._roots_on_path(("antigravity", "antigravity-ide", "agy-ide")) if r not in anti]
         if self.win:
             discord_roots = [os.path.join(local, n) for n in ("discord", "Discord", "DiscordPTB", "discordptb", "DiscordCanary", "discordcanary")]
             ghd_roots = [os.path.join(local, "GitHubDesktop"), os.path.join(local, "Programs", "GitHub Desktop"),
@@ -1514,12 +1559,30 @@ class MachineScan:
                     if n.endswith(INZ_SUFFIXES):
                         self.add("app-trojaned", HIGH, os.path.join(d, n), "%s has a %s file beside its program files (the backdoor's injected module or the original it replaced): reinstall %s" % (
                             app, n[n.index(".inz"):], app))
+        # An app packed into one app.asar (the Antigravity agent app) has no loose program file for
+        # the backdoor to patch. Look for its .inz files anyway, and name it, so it is not reported
+        # as a layout this scanner does not know.
+        packed = set()
+        for r in self._app_roots.get("Antigravity", []):
+            res = self._packed_resources(r) if os.path.isdir(r) else None
+            if not res:
+                continue
+            packed.add(r)
+            self.checked["app_packed"].append({"app": "Antigravity", "folder": r})
+            try:
+                names = os.listdir(res)
+            except OSError:
+                names = []
+            for n in sorted(names):
+                if n.endswith(INZ_SUFFIXES):
+                    self.add("app-trojaned", HIGH, os.path.join(res, n), "Antigravity has a %s file beside its app.asar (the backdoor's injected module or the original it replaced): reinstall Antigravity" % (
+                        n[n.index(".inz"):],))
         # An app folder with no program file in it: an uninstall's leftovers, or a layout this
         # scanner does not know. Said out loud, so "0 files" is not read as "checked and clean".
         for app, roots in self._app_roots.items():
             if app in self.checked["apps_checked"]:
                 continue
-            found = [r for r in roots if os.path.isdir(r)]
+            found = [r for r in roots if os.path.isdir(r) and r not in packed]
             if found:
                 self.checked["app_leftovers"].append({"app": app, "folder": found[0]})
 
@@ -1640,8 +1703,11 @@ def machine_summary(checked):
     if apps:
         out.append("Desktop apps checked: %s (%d program file%s)" % (
             ", ".join(apps), len(checked["app_files"]), "" if len(checked["app_files"]) == 1 else "s"))
-    else:
+    elif not checked.get("app_packed"):
         out.append("Desktop apps: none of VS Code, Cursor, Antigravity, Discord or GitHub Desktop is installed in a place this scanner knows")
+    for pk in checked.get("app_packed") or []:
+        out.append("Found the %s agent app, packed in one app.asar file: it has none of the program files the backdoor patches, so only the folder beside app.asar was checked: %s" % (
+            pk["app"], pk["folder"]))
     for lo in checked.get("app_leftovers") or []:
         out.append("Found a %s folder but none of the program files this scanner reads, so %s was not checked (left over from an uninstall, or a layout this scanner does not know): %s" % (
             lo["app"], lo["app"], lo["folder"]))
