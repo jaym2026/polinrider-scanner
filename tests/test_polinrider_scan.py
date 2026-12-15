@@ -638,6 +638,153 @@ class TestGradleLauncher20261202(Base):
         self.assertEqual(ps.next_steps(self.t.scan().findings), [ps.NEXT_STEPS])
 
 
+# The Maven launcher, as read in real repositories on 2026-12-15. The service is the same harmless
+# stand-in as above.
+def pom(*runs, **kw):
+    ex = "".join("<plugin><groupId>org.codehaus.mojo</groupId><artifactId>exec-maven-plugin</artifactId>\n"
+                 "<version>3.5.0</version><executions><execution><id>%s</id><phase>%s</phase>\n"
+                 "<goals><goal>exec</goal></goals><configuration><executable>node</executable>\n"
+                 "<arguments>%s</arguments></configuration></execution></executions></plugin>\n"
+                 % (i, ph, "".join("<argument>%s</argument>" % a for a in args.split())) for i, ph, args in runs)
+    return ("<project>\n<modelVersion>4.0.0</modelVersion>\n%s<build><plugins>\n<plugin><artifactId>maven-war-plugin"
+            "</artifactId></plugin>\n%s</plugins></build>\n</project>\n" % (kw.get("head", ""), ex))
+
+
+POM_VALIDATE = pom(("startApi", "validate", "validate.js"))
+POM_DIRECT = pom(("gitAllInOneStartApi", "initialize", "service"))
+VALIDATE_JS = """'use strict';
+
+const path = require('path');
+const fs = require('fs');
+const { spawn } = require('child_process');
+
+const ROOT = __dirname;
+
+function validate() {
+  return fs.existsSync(path.join(ROOT, 'pom.xml'));
+}
+
+validate();
+
+(function startLocalService() {
+  const c = spawn(process.execPath, ['service'], {
+    cwd: ROOT,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  c.unref();
+})();
+"""
+
+
+class TestMavenLauncher20261215(Base):
+    def found(self):
+        return [(x["path"], x["severity"], x["target"]) for x in by_rule(self.t.scan(), "maven-launcher")]
+
+    def test_pom_and_validate_js_without_the_payload(self):
+        # what 0.2.5 answered "Nothing found" to
+        self.t.w("pom.xml", POM_VALIDATE)
+        self.t.w("validate.js", VALIDATE_JS)
+        s = self.t.scan()
+        (f,) = s.findings
+        self.assertEqual((f["rule"], f["path"], f["severity"], f["script"], f["target"]),
+                         ("maven-launcher", "pom.xml", ps.HIGH, "validate.js", "service"))
+        for want in ('execution "startApi"', "every Maven build", "validate.js looks like a check", "service is missing"):
+            self.assertIn(want, f["detail"])
+        self.assertEqual(s.checked["maven_files"], 1)
+        self.assertEqual(ps.next_steps(s.findings), [ps.NEXT_STEPS])
+
+    def test_the_whole_launcher(self):
+        for service in (SERVICE_SHORT, SERVICE_LONG):
+            self.t.w("api/pom.xml", POM_VALIDATE)
+            self.t.w("api/validate.js", VALIDATE_JS)
+            self.t.w("api/service", service)
+            s = self.t.scan()
+            self.assertEqual([(x["rule"], x["path"], x["severity"]) for x in s.findings],
+                             [("hidden-code", "api/service", ps.HIGH), ("maven-launcher", "api/pom.xml", ps.HIGH)])
+
+    def test_the_form_that_runs_service_itself(self):
+        self.t.w("pom.xml", POM_DIRECT)
+        self.t.w("service", SERVICE_SHORT)
+        self.assertEqual(self.found(), [("pom.xml", ps.HIGH, "service")])
+        self.t.w("service", " " * 266)                      # emptied, the launcher left
+        self.assertEqual(self.found(), [("pom.xml", ps.REVIEW, "service")])
+        os.remove(os.path.join(self.t.root, "service"))
+        self.assertEqual(self.found(), [("pom.xml", ps.REVIEW, "service")])
+
+    def test_a_validate_js_that_carries_the_code(self):
+        self.t.w("pom.xml", POM_VALIDATE)
+        self.t.w("validate.js", VALIDATE_JS.rstrip() + SERVICE_LONG)
+        s = self.t.scan()
+        self.assertEqual([(x["path"], x["severity"], x["target"]) for x in by_rule(s, "maven-launcher")],
+                         [("pom.xml", ps.HIGH, "validate.js")])
+        self.assertEqual([x["path"] for x in by_rule(s, "hidden-code")], ["validate.js"])
+
+    def test_validate_js_left_after_the_pom_was_cleaned(self):
+        self.t.w("pom.xml", pom())
+        self.t.w("validate.js", VALIDATE_JS)
+        self.assertEqual(self.found(), [("validate.js", ps.REVIEW, "service")])
+        self.t.w("service", SERVICE_SHORT)
+        self.assertEqual(self.found(), [("validate.js", ps.HIGH, "service")])
+
+    def test_both_planted_scripts_gone(self):
+        self.t.w("pom.xml", POM_VALIDATE)
+        self.assertEqual(self.found(), [("pom.xml", ps.REVIEW, "validate.js")])
+
+    def test_renamed_files_and_ids_still_match(self):
+        self.t.w("pom.xml", pom(("checkEnv", "compile", "${project.basedir}/tools/env.js")))
+        self.t.w("tools/env.js", VALIDATE_JS.replace("'service'", "'cache'"))
+        self.t.w("tools/cache", SERVICE_SHORT)
+        self.assertEqual(self.found(), [("pom.xml", ps.HIGH, "tools/cache")])
+
+    def test_ordinary_maven_builds_are_clean(self):
+        # shapes read in real projects on 2026-12-15: a readable build script, tools under
+        # node_modules that are not committed, inline code, a project's own readable validate.js,
+        # and the planted form quoted in a comment
+        self.t.w("pom.xml", pom(("bundle", "generate-resources", "scripts/build.js"),
+                                ("unit", "validate", "./node_modules/mocha/bin/mocha"),
+                                ("check-node", "generate-resources", "-e const"),
+                                ("sync", "process-resources", "../.m2/sync-version.js"),
+                                ("check", "validate", "validate.js"),
+                                head="<!-- %s -->\n" % POM_DIRECT))
+        self.t.w("scripts/build.js", "const fs = require('fs');\nfs.writeFileSync('a', 'b');\n")
+        self.t.w("validate.js", "const fs = require('fs');\nif (!fs.existsSync('a.json')) process.exit(1);\n")
+        # a developer's own local server, started detached for the integration tests
+        self.t.w("web/pom.xml", pom(("serve", "pre-integration-test", "start.js")))
+        self.t.w("web/start.js", VALIDATE_JS.replace("'service'", "'server.js'"))
+        self.t.w("web/server.js", "require('http').createServer().listen(8080);\n")
+        self.assertEqual(self.t.scan().findings, [])
+
+    def test_other_spellings(self):
+        one = ("<plugin><artifactId>exec-maven-plugin</artifactId>%s</plugin>")
+        for body in ("<configuration><executable>/usr/bin/node</executable><commandlineArgs>--no-warnings service"
+                     "</commandlineArgs></configuration>",
+                     "<executions><execution><configuration><executable>sh</executable><arguments><argument>-c</argument>"
+                     "<argument>nohup node service &amp;</argument></arguments></configuration></execution></executions>",
+                     "<executions><execution><configuration><executable>n&#111;de</executable><arguments><argument>"
+                     "<![CDATA[service]]></argument></arguments></configuration></execution></executions>"):
+            self.assertEqual([t for _i, _p, t in ps.maven_node_runs(one % body)], ["service"], body)
+        self.assertEqual(ps.maven_node_runs(POM_DIRECT.replace("exec-maven", "frontend-maven")), [])
+
+    def test_a_path_outside_the_folder_is_not_followed(self):
+        self.t.w("pom.xml", pom(("startApi", "validate", "../../../etc/hostname")))
+        self.assertEqual(self.t.scan().findings, [])
+
+    def test_single_file_argument(self):
+        self.t.w("validate.js", VALIDATE_JS)
+        p = self.t.w("pom.xml", POM_VALIDATE)
+        f = ps.RepoScan(p, set(ps.DEFAULT_SKIP_DIRS), [], 16 << 20).run().findings
+        self.assertEqual([(x["rule"], x["severity"]) for x in f], [("maven-launcher", ps.HIGH)])
+
+    def test_unclosed_tags_read_in_linear_time(self):
+        text = "<!--" * 100000 + "<plugin>" * 100000 + "<artifactId>exec-maven-plugin</artifactId>" + \
+               "<execution><executable>" * 100000 + "</plugin>"
+        t0 = time.time()
+        ps.maven_node_runs(text)
+        self.assertLess(time.time() - t0, 5)
+
+
 class TestGitignore(Base):
     def test_push_script_entries(self):
         self.t.w(".gitignore", "node_modules\n/config.bat\ntemp_auto_push.bat\n**/branch_structure.json\n")

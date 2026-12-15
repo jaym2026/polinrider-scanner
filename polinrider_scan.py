@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """polinrider_scan.py - a static scanner for the PolinRider / Contagious Interview fake-font
 implant, the #ghc2 stealer, the GhostAction GitHub Actions workflow (including its
-self-hosted runner backdoor), and the Python and Android Gradle loaders that start it.
+self-hosted runner backdoor), and the Python, Android Gradle and Maven loaders that start it.
 
 It reads files as bytes and matches patterns. It never runs, imports, evaluates or fetches
 anything it finds, and it never starts node or npm: a trojaned npm restarts the backdoor on
@@ -21,6 +21,7 @@ import codecs
 import fnmatch
 import getpass
 import glob
+import html
 import json
 import os
 import re
@@ -29,7 +30,7 @@ import stat
 import subprocess
 import sys
 
-VERSION = "0.2.5"
+VERSION = "0.2.6"
 HIGH, REVIEW = "high", "review"
 SELF = os.path.realpath(os.path.abspath(__file__))
 try:
@@ -307,6 +308,92 @@ def gradle_hooks(text, task_names):
             if (hook, n) not in out:
                 out.append((hook, n))
     return out
+
+
+# The Maven launcher (first read in December 2026): a pom.xml execution of exec-maven-plugin that
+# runs node in an early phase, so every Maven build starts it. Two forms: id gitAllInOneStartApi,
+# phase initialize, runs `node service` (a file with no extension that opens on ~200 spaces, as in
+# the Gradle launcher); id startApi, phase validate, runs `node validate.js`, a readable script
+# that looks like a check and ends by starting `node service` detached and hidden. Plenty of
+# projects run node from this plugin, so the ids only decide what an absent file means.
+# Matched on the text, never with an XML parser: a pom.xml here is untrusted input.
+MAVEN_ID = re.compile(r"startApi$", re.I)
+MAVEN_BASEDIR = re.compile(r"^\$\{(?:project\.)?basedir\}[\\/]*")
+NODE_EVAL = re.compile(r"^(?:-[ep]{1,2}|--eval|--print)(?:=|$)")
+JS_SPAWN = re.compile(
+    r"""\b(?:spawn|fork|execFile)\s*\(\s*(?:process\.execPath|process\.argv\[0\]|['"`]node(?:\.exe)?['"`])\s*,\s*"""
+    r"""\[\s*(?:path\.(?:join|resolve)\(\s*\w+\s*,\s*)?['"`]([^'"`]+)['"`]""")
+JS_DETACHED = re.compile(r"\bdetached\s*:\s*(?:true|!0)")
+SPAWN_SCRIPT_MAX = 64000  # the planted validate.js is 878 bytes
+
+
+def xml_blocks(text, opening, closing):
+    """Every (start, end, inside) between two literal strings, left to right, never overlapping.
+    One pass, however many tags are left unclosed."""
+    out, pos = [], 0
+    while True:
+        a = text.find(opening, pos)
+        b = text.find(closing, a + len(opening)) if a != -1 else -1
+        if b == -1:
+            return out
+        out.append((a, b + len(closing), text[a + len(opening): b]))
+        pos = b + len(closing)
+
+
+def xml_without(text, opening, closing):
+    out, pos = [], 0
+    for a, b, _inside in xml_blocks(text, opening, closing):
+        out.append(text[pos:a])
+        pos = b
+    return " ".join(out + [text[pos:]])
+
+
+def xml_values(block, tag):
+    """The text of every <tag> in a block, CDATA unwrapped and entities decoded."""
+    out = []
+    for _a, _b, v in xml_blocks(block, "<%s>" % tag, "</%s>" % tag):
+        v = v.strip()
+        out.append(v[9:-3].strip() if v.startswith("<![CDATA[") and v.endswith("]]>") else html.unescape(v).strip())
+    return out
+
+
+def maven_node_runs(text):
+    """Every place a pom.xml's exec-maven-plugin runs node on a file.
+    -> [(execution id or None, phase or None, target as written)]"""
+    def args_in(x):
+        return xml_values(x, "argument") + xml_values(x, "commandlineArgs")
+    out = []
+    for _a, _b, plugin in xml_blocks(xml_without(text, "<!--", "-->"), "<plugin>", "</plugin>"):
+        if "exec-maven-plugin" not in xml_values(plugin, "artifactId"):
+            continue
+        shared = xml_without(plugin, "<executions>", "</executions>")
+        for b in [x for _s, _e, x in xml_blocks(plugin, "<execution>", "</execution>")] or [""]:
+            exe = (xml_values(b, "executable") or xml_values(shared, "executable") or [""])[0]
+            args = args_in(b) or args_in(shared)
+            if re.search(r"(?:^|[\\/])node(?:\.exe)?$", exe):
+                words = [w.strip("'\"") for a in args for w in a.split()]
+                target = next((w for w in words if w and not w.startswith("-")), None)
+                if any(NODE_EVAL.match(w) for w in words[:words.index(target) if target else 0]):
+                    continue  # node -e "const ...": code in the pom.xml, not a file
+            else:             # sh -c "node service", cmd /c node validate.js
+                m = GRADLE_NODE[0].search(" ".join([exe] + args))
+                target = m.group(1) if m else None
+            target = MAVEN_BASEDIR.sub("", (target or "").replace("\\", "/"))
+            row = ((xml_values(b, "id") or [None])[0], (xml_values(b, "phase") or [None])[0], target)
+            if target and row not in out:
+                out.append(row)
+    return out
+
+
+def detached_node_target(data):
+    """The file a small readable script starts with node as a detached process, else None."""
+    if not data or len(data) > SPAWN_SCRIPT_MAX:
+        return None
+    text = decode_text(data)
+    m = JS_SPAWN.search(text)
+    if not m or not JS_DETACHED.search(text, m.end(), m.end() + 400):
+        return None
+    return m.group(1)
 
 
 def padded_code(data):
@@ -602,8 +689,9 @@ class RepoScan:
         self.cap = cap
         self.findings = []
         self.checked = {"files": 0, "font_like_files": 0, "task_files": 0, "package_json": 0,
-                        "gitignore": 0, "config_files": 0, "code_files": 0, "workflow_files": 0, "gradle_files": 0,
+                        "gitignore": 0, "config_files": 0, "code_files": 0, "workflow_files": 0, "gradle_files": 0, "maven_files": 0,
                         "unreadable": 0, "truncated": 0}
+        self.poms = []    # pom.xml files, judged once the walk is done
         self.gradle = {}  # Gradle build file -> its text, judged together once the walk is done
 
     # -- plumbing ---------------------------------------------------------------------------
@@ -666,6 +754,7 @@ class RepoScan:
         if self.single:
             self.scan_file(self.single)
             self.check_gradle()
+            self.check_maven()
             return self
         for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False, onerror=self.walk_error):
             dirnames[:] = sorted(d for d in dirnames
@@ -683,6 +772,7 @@ class RepoScan:
                     continue
                 self.scan_file(p)
         self.check_gradle()
+        self.check_maven()
         return self
 
     @staticmethod
@@ -703,6 +793,9 @@ class RepoScan:
             self.check_workflow(p)
         elif GRADLE_FILE.search(name):
             self.read_gradle(p)
+        elif name == "pom.xml":
+            self.checked["maven_files"] += 1
+            self.poms.append(p)
         elif name == "tasks.json" and parent == ".vscode":
             self.check_tasks(p, os.path.dirname(os.path.dirname(p)))
         elif name.endswith(".code-workspace"):
@@ -722,7 +815,7 @@ class RepoScan:
         elif ext in TEXT_SCAN_EXT:
             self.check_code(p, ext)
         # package.json and tasks files can hold markers too
-        if name in ("tasks.json", "package.json") or name.endswith(".code-workspace"):
+        if name in ("tasks.json", "package.json", "pom.xml") or name.endswith(".code-workspace"):
             data = self.read(p)
             if data:
                 m = markers_in(data)
@@ -1026,6 +1119,67 @@ class RepoScan:
                          "%s depends on the root project's task \"%s\", which no build file in the scanned folder "
                          "registers: what is left of the launcher once its task is removed, or a task defined "
                          "elsewhere (check by hand)" % (hook, quote(n, 40)), hooks=[[self.rel(g), hook]])
+
+    # -- Maven launcher ------------------------------------------------------------------
+    def maven_script(self, p):
+        """A readable script that starts another file with node, detached. -> (target path, state,
+        description) judged like a Gradle target, or None when it starts nothing, or starts a file
+        that is readable or has an extension and is not there (a developer's own local server)."""
+        t = detached_node_target(self.read(p))
+        tp = self._resolve(os.path.dirname(p), t) if t else None
+        if not tp:
+            return None
+        state, what = self.gradle_target(tp)
+        if state in ("plain", "folder") or (state != "live" and ext_of(tp) != ""):
+            return None
+        return tp, state, what
+
+    def check_maven(self):
+        """A pom.xml that runs `node <file>` through exec-maven-plugin, judged by what that file
+        holds, or by what it starts when it is a readable script; then a planted validate.js that no
+        pom.xml names (the pom.xml was cleaned first, or only ever named `service`)."""
+        judged = set()
+        for g in self.poms:
+            data = self.read(g)
+            for eid, phase, target in maven_node_runs(decode_text(data)) if data else []:
+                tp = self._resolve(os.path.dirname(g), target)
+                if not tp:
+                    continue
+                named = bool(MAVEN_ID.search(eid or ""))
+                state, what = self.gradle_target(tp)
+                bits = ["%s runs `node %s`%s" % (
+                    'execution "%s"' % quote(eid, 40) if eid else "exec-maven-plugin", self.rel(tp),
+                    " in the %s phase, so every Maven build starts it" % quote(phase, 30) if phase else "")]
+                last = tp
+                chain = self.maven_script(tp) if state == "plain" else None
+                if chain:
+                    last, state, what = chain
+                    bits.append("%s looks like a check, then starts `node %s` in the background, out of sight" % (
+                        self.rel(tp), self.rel(last)))
+                elif state in ("plain", "folder") or (
+                        state != "live" and not named and os.path.basename(tp) != "service"):
+                    continue
+                bits.append("%s %s" % (self.rel(last), what))
+                judged.add(tp)
+                # the whole launcher with only its payload gone is still the campaign's shape
+                sev = HIGH if state == "live" or (chain and named) else REVIEW
+                if sev == REVIEW:
+                    bits.append("check by hand")
+                self.add("maven-launcher", sev, g, "; ".join(bits), target=self.rel(last),
+                         script=self.rel(tp) if chain else None)
+        for g in self.poms:
+            p = os.path.join(os.path.dirname(g), "validate.js")
+            if p in judged or not self.isfile(p):
+                continue
+            judged.add(p)
+            chain = self.maven_script(p)
+            if chain:
+                tp, state, what = chain
+                self.add("maven-launcher", HIGH if state == "live" else REVIEW, p,
+                         "looks like a check, then starts `node %s` in the background, out of sight; %s %s; no pom.xml "
+                         "in the scanned folder runs it now, so it is what is left of the launcher%s" % (
+                             self.rel(tp), self.rel(tp), what, "" if state == "live" else " (check by hand)"),
+                         target=self.rel(tp), script=self.rel(p))
 
     # -- rule 1: folder-open tasks ---------------------------------------------------------
     def check_tasks(self, p, workspace):
@@ -1719,9 +1873,9 @@ def render_text(mode, roots, findings, checked):
     out = ["polinrider-scan %s, %s scan of %s" % (VERSION, mode, ", ".join(roots))]
     if mode == "repository":
         c = checked
-        out.append("Checked %d files: %d font-like, %d task files, %d package.json, %d .gitignore, %d config, %d workflows, %d Gradle, %d other code%s" % (
+        out.append("Checked %d files: %d font-like, %d task files, %d package.json, %d .gitignore, %d config, %d workflows, %d Gradle, %d Maven, %d other code%s" % (
             c["files"], c["font_like_files"], c["task_files"], c["package_json"], c["gitignore"], c["config_files"],
-            c.get("workflow_files", 0), c.get("gradle_files", 0), c["code_files"], (", %d unreadable" % c["unreadable"]) if c["unreadable"] else ""))
+            c.get("workflow_files", 0), c.get("gradle_files", 0), c.get("maven_files", 0), c["code_files"], (", %d unreadable" % c["unreadable"]) if c["unreadable"] else ""))
         if c["truncated"]:
             out.append("%d files were larger than --max-file-mb; only their first and last halves of that size were read" % c["truncated"])
     else:
