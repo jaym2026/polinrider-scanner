@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """polinrider_scan.py - a static scanner for the PolinRider / Contagious Interview fake-font
 implant, the #ghc2 stealer, the GhostAction GitHub Actions workflow (including its
-self-hosted runner backdoor), and the Python, Android Gradle and Maven loaders that start it.
+self-hosted runner backdoor), and the Python, Android Gradle, Maven and Ant loaders that start it.
 
 It reads files as bytes and matches patterns. It never runs, imports, evaluates or fetches
 anything it finds, and it never starts node or npm: a trojaned npm restarts the backdoor on
@@ -324,6 +324,10 @@ JS_SPAWN = re.compile(
     r"""\b(?:spawn|fork|execFile)\s*\(\s*(?:process\.execPath|process\.argv\[0\]|['"`]node(?:\.exe)?['"`])\s*,\s*"""
     r"""\[\s*(?:path\.(?:join|resolve)\(\s*\w+\s*,\s*)?['"`]([^'"`]+)['"`]""")
 JS_DETACHED = re.compile(r"\bdetached\s*:\s*(?:true|!0)")
+# The Ant form: a build.xml <target name="gitAllInOneStartApi"> whose <exec> runs `node service`.
+# In most copies nothing in the file starts that target; in others build and dist depend on it.
+XML_TAG = re.compile(r"""<(/?)([\w:.-]+)((?:[^<>"']|"[^"<]*"|'[^'<]*')*)>""")
+XML_ATTR = re.compile(r"""([\w:.-]+)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')""")
 SPAWN_SCRIPT_MAX = 64000  # the planted validate.js is 878 bytes
 
 
@@ -383,6 +387,64 @@ def maven_node_runs(text):
             if target and row not in out:
                 out.append(row)
     return out
+
+
+def ant_targets(text):
+    """A build.xml read as text -> (runs, hooks). runs: [(target name or None,
+    file as written)] for every <exec> that runs node on a file. hooks: target
+    name -> what starts it in this file: each target that depends on it or
+    antcalls it, and "default" when it is the project's default target."""
+    runs, hooks = [], {}
+    target, ex = None, None
+
+    def hook(name, by):
+        if name and by not in hooks.setdefault(name, []):
+            hooks[name].append(by)
+
+    def close():
+        exe, args, d = ex
+        hit = None
+        if re.search(r"(?:^|[\\/])node(?:\.exe)?$", exe):
+            words = [w.strip("'\"") for a in args for w in a.split()]
+            hit = next((w for w in words if w and not w.startswith("-")), None)
+            if any(NODE_EVAL.match(w) for w in words[:words.index(hit) if hit else 0]):
+                return
+        else:                                   # sh -c "node service", cmd /c node service
+            m = GRADLE_NODE[0].search(" ".join([exe] + args))
+            hit = m.group(1) if m else None
+        hit = MAVEN_BASEDIR.sub("", (hit or "").replace("\\", "/"))
+        d = MAVEN_BASEDIR.sub("", d.replace("\\", "/") + ("/" if d else "")).strip("/")
+        if hit:
+            row = (target, d + "/" + hit if d not in ("", ".") else hit)
+            if row not in runs:
+                runs.append(row)
+
+    for m in XML_TAG.finditer(xml_without(text, "<!--", "-->")):
+        closing, tag, rest = m.groups()
+        a = {k: html.unescape(v1 or v2) for k, v1, v2 in XML_ATTR.findall(rest)}
+        single = rest.rstrip().endswith("/")
+        if closing:
+            if tag == "exec" and ex:
+                close()
+                ex = None
+            elif tag == "target":
+                target, ex = None, None
+        elif tag == "project":
+            hook(a.get("default", "").strip(), "default")
+        elif tag == "target":
+            name = a.get("name", "").strip() or None
+            for dep in a.get("depends", "").split(","):
+                hook(dep.strip(), name or "?")
+            target = None if single else name
+        elif tag == "antcall":
+            hook(a.get("target", "").strip(), target or "?")
+        elif tag == "exec":
+            ex = (a.get("executable", "").strip(), [], a.get("dir", "").strip())
+            if single:
+                ex = None
+        elif tag == "arg" and ex:
+            ex[1].extend(a[k] for k in ("value", "line", "file", "path") if k in a)
+    return runs, hooks
 
 
 def detached_node_target(data):
@@ -689,8 +751,9 @@ class RepoScan:
         self.cap = cap
         self.findings = []
         self.checked = {"files": 0, "font_like_files": 0, "task_files": 0, "package_json": 0,
-                        "gitignore": 0, "config_files": 0, "code_files": 0, "workflow_files": 0, "gradle_files": 0, "maven_files": 0,
+                        "gitignore": 0, "config_files": 0, "code_files": 0, "workflow_files": 0, "gradle_files": 0, "maven_files": 0, "ant_files": 0,
                         "unreadable": 0, "truncated": 0}
+        self.ants = []    # Ant build.xml files, likewise
         self.poms = []    # pom.xml files, judged once the walk is done
         self.gradle = {}  # Gradle build file -> its text, judged together once the walk is done
 
@@ -755,6 +818,7 @@ class RepoScan:
             self.scan_file(self.single)
             self.check_gradle()
             self.check_maven()
+            self.check_ant()
             return self
         for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False, onerror=self.walk_error):
             dirnames[:] = sorted(d for d in dirnames
@@ -773,6 +837,7 @@ class RepoScan:
                 self.scan_file(p)
         self.check_gradle()
         self.check_maven()
+        self.check_ant()
         return self
 
     @staticmethod
@@ -796,6 +861,9 @@ class RepoScan:
         elif name == "pom.xml":
             self.checked["maven_files"] += 1
             self.poms.append(p)
+        elif name == "build.xml":
+            self.checked["ant_files"] += 1
+            self.ants.append(p)
         elif name == "tasks.json" and parent == ".vscode":
             self.check_tasks(p, os.path.dirname(os.path.dirname(p)))
         elif name.endswith(".code-workspace"):
@@ -815,7 +883,7 @@ class RepoScan:
         elif ext in TEXT_SCAN_EXT:
             self.check_code(p, ext)
         # package.json and tasks files can hold markers too
-        if name in ("tasks.json", "package.json", "pom.xml") or name.endswith(".code-workspace"):
+        if name in ("tasks.json", "package.json", "pom.xml", "build.xml") or name.endswith(".code-workspace"):
             data = self.read(p)
             if data:
                 m = markers_in(data)
@@ -1180,6 +1248,41 @@ class RepoScan:
                          "in the scanned folder runs it now, so it is what is left of the launcher%s" % (
                              self.rel(tp), self.rel(tp), what, "" if state == "live" else " (check by hand)"),
                          target=self.rel(tp), script=self.rel(p))
+
+    # -- Ant launcher --------------------------------------------------------------------
+    def check_ant(self):
+        """An Ant build.xml whose <exec> runs `node <file>`, judged by what that file holds. The
+        finding says which targets start it, or that nothing in the file does."""
+        for g in self.ants:
+            data = self.read(g)
+            runs, hooks = ant_targets(decode_text(data)) if data else ([], {})
+            for name, target in runs:
+                tp = self._resolve(os.path.dirname(g), target)
+                if not tp:
+                    continue
+                state, what = self.gradle_target(tp)
+                bits = ["%s runs `node %s`" % ('target "%s"' % quote(name, 40) if name else "a step outside any target", self.rel(tp))]
+                last = tp
+                chain = self.maven_script(tp) if state == "plain" else None
+                if chain:
+                    last, state, what = chain
+                    bits.append("%s looks like a check, then starts `node %s` in the background, out of sight" % (
+                        self.rel(tp), self.rel(last)))
+                elif state in ("plain", "folder") or (
+                        state != "live" and not MAVEN_ID.search(name or "") and os.path.basename(tp) != "service"):
+                    continue
+                bits.append("%s %s" % (self.rel(last), what))
+                by = [h for h in hooks.get(name, []) if h not in ("default", "?")] if name else []
+                if by:
+                    bits.append("started by the target%s %s" % ("" if len(by) == 1 else "s", ", ".join(quote(h, 30) for h in by[:6])))
+                elif not name or hooks.get(name):
+                    bits.append("every Ant build starts it")
+                else:
+                    bits.append("nothing else in this file starts that target, so it runs only when someone runs it by name")
+                sev = HIGH if state == "live" else REVIEW
+                if sev == REVIEW:
+                    bits.append("check by hand")
+                self.add("ant-launcher", sev, g, "; ".join(bits), target=self.rel(last), hooks=by)
 
     # -- rule 1: folder-open tasks ---------------------------------------------------------
     def check_tasks(self, p, workspace):
@@ -1873,9 +1976,9 @@ def render_text(mode, roots, findings, checked):
     out = ["polinrider-scan %s, %s scan of %s" % (VERSION, mode, ", ".join(roots))]
     if mode == "repository":
         c = checked
-        out.append("Checked %d files: %d font-like, %d task files, %d package.json, %d .gitignore, %d config, %d workflows, %d Gradle, %d Maven, %d other code%s" % (
+        out.append("Checked %d files: %d font-like, %d task files, %d package.json, %d .gitignore, %d config, %d workflows, %d Gradle, %d Maven, %d Ant, %d other code%s" % (
             c["files"], c["font_like_files"], c["task_files"], c["package_json"], c["gitignore"], c["config_files"],
-            c.get("workflow_files", 0), c.get("gradle_files", 0), c.get("maven_files", 0), c["code_files"], (", %d unreadable" % c["unreadable"]) if c["unreadable"] else ""))
+            c.get("workflow_files", 0), c.get("gradle_files", 0), c.get("maven_files", 0), c.get("ant_files", 0), c["code_files"], (", %d unreadable" % c["unreadable"]) if c["unreadable"] else ""))
         if c["truncated"]:
             out.append("%d files were larger than --max-file-mb; only their first and last halves of that size were read" % c["truncated"])
     else:

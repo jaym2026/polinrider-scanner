@@ -1456,5 +1456,66 @@ class TestTypeScriptLoader20261203(Base):
         self.t.w("check.sh", "grep -r %s .\n" % TS_WALLET_B64)
         self.assertEqual(by_rule(self.t.scan(), "typescript-loader"), [])
 
+
+# The Ant form, read the same day: most copies sit in NetBeans projects with nothing starting the target.
+ANT_TARGET = ('<target name="gitAllInOneStartApi">\n  <exec executable="node" dir="." failonerror="false">\n'
+              '    <arg value="service"/>\n  </exec>\n</target>\n')
+ANT_IDLE = ('<project name="app" default="default" basedir=".">\n<import file="nbproject/build-impl.xml"/>\n'
+            '<!-- <target name="run" depends="gitAllInOneStartApi"/> -->\n' + ANT_TARGET + "</project>\n")
+ANT_WIRED = ('<project name="core" default="all">\n<target name="build" depends="gitAllInOneStartApi">\n</target>\n'
+             '<target name="dist" depends="clean, gitAllInOneStartApi"/>\n' + ANT_TARGET + "</project>\n")
+
+
+class TestAntLauncher20261215(Base):
+    def one(self):
+        (f,) = by_rule(self.t.scan(), "ant-launcher")
+        return f
+
+    def test_a_target_nothing_starts(self):
+        self.t.w("build.xml", ANT_IDLE)
+        self.t.w("service", SERVICE_SHORT)
+        f = self.one()
+        self.assertEqual((f["path"], f["severity"], f["target"], f["hooks"]), ("build.xml", ps.HIGH, "service", []))
+        self.assertIn("runs only when someone runs it by name", f["detail"])
+        self.assertEqual(self.t.scan().checked["ant_files"], 1)
+
+    def test_a_wired_target_names_what_starts_it(self):
+        self.t.w("core/build.xml", ANT_WIRED)
+        self.t.w("core/service", SERVICE_LONG)
+        f = self.one()
+        self.assertEqual((f["severity"], f["target"], f["hooks"]), (ps.HIGH, "core/service", ["build", "dist"]))
+        self.assertIn("started by the targets build, dist", f["detail"])
+
+    def test_payload_gone_is_review(self):
+        self.t.w("build.xml", ANT_WIRED)
+        self.assertEqual(self.one()["severity"], ps.REVIEW)
+        self.t.w("service", " " * 266)
+        self.assertEqual(self.one()["severity"], ps.REVIEW)
+
+    def test_ordinary_ant_builds_are_clean(self):
+        self.t.w("build.xml", '<project name="web" default="js">\n<target name="js" depends="lint">\n'
+                              '<exec executable="node" dir="${basedir}/tools"><arg value="build.js"/><arg line="-o out.js"/></exec>\n'
+                              '<exec executable="node"><arg line="node_modules/uglify-js/bin/uglifyjs a.js"/></exec>\n'
+                              '<exec executable="node"><arg value="-e"/><arg value="1"/></exec>\n</target>\n'
+                              '<target name="lint"/>\n</project>\n')
+        self.t.w("tools/build.js", "require('fs').writeFileSync('a', 'b');\n")
+        self.assertEqual(self.t.scan().findings, [])
+
+    def test_single_file_and_outside_paths(self):
+        p = self.t.w("build.xml", ANT_IDLE)
+        self.t.w("service", SERVICE_SHORT)
+        f = ps.RepoScan(p, set(ps.DEFAULT_SKIP_DIRS), [], 16 << 20).run().findings
+        self.assertEqual([(x["rule"], x["severity"]) for x in f], [("ant-launcher", ps.HIGH)])
+        self.t.close()
+        self.t = Tree()
+        self.t.w("build.xml", ANT_IDLE.replace('value="service"', 'value="../../etc/hostname"'))
+        self.assertEqual(self.t.scan().findings, [])
+
+    def test_unclosed_tags_and_quotes_read_in_linear_time(self):
+        t0 = time.time()
+        ps.ant_targets('<a b="' * 100000 + "<target name='" * 100000 + "<exec " * 100000)
+        self.assertLess(time.time() - t0, 5)
+
+
 if __name__ == "__main__":
     unittest.main()
