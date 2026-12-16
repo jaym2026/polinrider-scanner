@@ -30,7 +30,7 @@ import stat
 import subprocess
 import sys
 
-VERSION = "0.2.6"
+VERSION = "0.2.7"
 HIGH, REVIEW = "high", "review"
 SELF = os.path.realpath(os.path.abspath(__file__))
 try:
@@ -61,7 +61,7 @@ CODE_EXT = {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"}
 # Files whose text is searched for the fixed markers. Documentation (.md, .txt) is left out on
 # purpose: threat reports and blocklists quote these markers.
 TEXT_SCAN_EXT = CODE_EXT | {".json", ".sh", ".bash", ".zsh", ".cmd", ".bat", ".ps1", ".py",
-                            ".yml", ".yaml", ""}
+                            ".yml", ".yaml", ".php", ""}
 
 # Real font and other binary signatures (first bytes).
 FONT_MAGIC = (b"wOF2", b"wOFF", b"OTTO", b"\x00\x01\x00\x00", b"true", b"typ1", b"ttcf")
@@ -479,7 +479,15 @@ WS_RUN = re.compile(rb"(?<![ \t\x0b\x0c\xa0])(?:[ \t\x0b\x0c]|\xc2\xa0){100,}")
 # where a whitespace run alone is not enough to call it).
 EVIL_TAIL = re.compile(rb"""global\.i\s*=|global\[\s*['"]|_0x[0-9a-f]{4}|_\$_[0-9a-f]{4}|rmcej%otb%"""
                        rb"""|__inz|/\*(?:C2|M2|RS2)\d{5}A?\*/|\beval\s*\(|\bFunction\s*\("""
-                       rb"""|child_process|\brequire\s*\(|fromCharCode|\batob\s*\(""")
+                       rb"""|child_process|\brequire\s*\(|fromCharCode|\batob\s*\("""
+                       # the build tag: `var z = '-8210-2';`, and since December 2026 `var bx = '-0029-2';`
+                       rb"""|\b(?:var|let|const)\s+[A-Za-z_$]{1,3}\s*=\s*['"]-[^'"\s]{1,24}['"]\s*;""")
+# An implant whose opening is none of those: at least this much on the same line after the run,
+# starting like a statement and holding code. A long blank string literal in a minified library goes
+# on with a quote, and a far-right comment is short.
+LONG_TAIL = 2000
+TAIL_OPEN = re.compile(rb"""(?:global|var|let|const|function|async|try|eval|import|require|module|void|new)\b|[(!;+\[{]|/\*|_""")
+TAIL_CODE = re.compile(rb"""_0x[0-9a-f]{4}|_\$_[0-9a-f]{4}|\bfunction\b|=>|\beval\s*\(|\bFunction\s*\(|\brequire\b|fromCharCode|\batob\s*\(""")
 CONFIG_FILE = re.compile(r"(?:^|/)(?:[\w.-]*[.-])?config\.(?:m?js|cjs|ts|mts|cts)$"
                          r"|(?:^|/)\.eslintrc\.c?js$|(?:^|/)\.babelrc\.c?js$|(?:^|/)(?:init|api\.js)$")
 
@@ -650,6 +658,25 @@ def markers_in(data):
     return [name for name, rx in MARKERS if rx.search(data)]
 
 
+# Laravel's command file, `artisan`: `exec('node init');` added as its last line (read December 2026).
+PHP_NODE = re.compile(r"""\b(?:shell_exec|exec|system|passthru|popen|proc_open)\s*\(\s*(['"])\s*(?:nohup\s+)?"""
+                      r"""node(?:\.exe)?\s+([^'"\s;&|>]+)[^'"]*\1""")
+PHP_COMMENT = re.compile(r"/\*.*?\*/|^[ \t]*(?://|#(?!!|\[))[^\n]*", re.S | re.M)
+
+
+class Tail(tuple):
+    """hidden_tail's (line number, whitespace run length, start of the code), and whether the code
+    is the implant's."""
+    implant = False
+
+
+def implant_tail(tail):
+    """Whether what follows a long whitespace run, up to the end of its line, is the implant: one of
+    its known openings, or a long block of code whatever it opens with."""
+    return bool(EVIL_TAIL.search(tail[:200])
+                or (len(tail) >= LONG_TAIL and TAIL_OPEN.match(tail) and TAIL_CODE.search(tail)))
+
+
 def hidden_tail(data, min_line=LONG_LINE):
     """-> (line number, whitespace run length, the code that follows) for a long line holding a
     run of 100+ whitespace characters followed by printable code (not control bytes, which is what
@@ -662,8 +689,9 @@ def hidden_tail(data, min_line=LONG_LINE):
         for m in WS_RUN.finditer(ln):
             e = m.end()
             if e < len(ln) and 0x21 <= ln[e] <= 0x7e:
-                hit = (no, e - m.start(), ln[e:e + 200])
-                if EVIL_TAIL.search(hit[2]):
+                hit = Tail((no, e - m.start(), ln[e:e + 200]))
+                hit.implant = implant_tail(ln[e:])
+                if hit.implant:
                     return hit
                 if first is None:
                     first = hit
@@ -864,6 +892,8 @@ class RepoScan:
         elif name == "build.xml":
             self.checked["ant_files"] += 1
             self.ants.append(p)
+        elif name == "artisan":
+            self.check_artisan(p)
         elif name == "tasks.json" and parent == ".vscode":
             self.check_tasks(p, os.path.dirname(os.path.dirname(p)))
         elif name.endswith(".code-workspace"):
@@ -1052,7 +1082,7 @@ class RepoScan:
         t = hidden_tail(data) if ext in CODE_EXT or ext == "" else None
         if t and loader_line is not None and t[0] == loader_line:
             t = None                    # the loader's own line, already reported
-        if t and EVIL_TAIL.search(t[2]):
+        if t and t.implant:
             self.add("hidden-code", HIGH, p, "line %d: %d spaces/tabs, then `%s`%s" % (
                 t[0], t[1], quote(t[2], 40), ("; markers: " + ", ".join(m)) if m else ""))
         elif m:
@@ -1283,6 +1313,28 @@ class RepoScan:
                 if sev == REVIEW:
                     bits.append("check by hand")
                 self.add("ant-launcher", sev, g, "; ".join(bits), target=self.rel(last), hooks=by)
+
+    # -- Laravel's artisan -----------------------------------------------------------------
+    def check_artisan(self, p):
+        """A PHP `artisan` file with a line that runs `node <file>`, judged by what that file holds."""
+        self.check_code(p, "")
+        data = self.read(p)
+        if not data or b"<?php" not in data[:400]:
+            return
+        seen = set()
+        for m in PHP_NODE.finditer(PHP_COMMENT.sub("", decode_text(data))):
+            target = m.group(2)
+            tp = None if target.startswith("-") else self._resolve(os.path.dirname(p), target)
+            if not tp or tp in seen:
+                continue
+            seen.add(tp)
+            state, what = self.gradle_target(tp)
+            if state in ("plain", "folder") or (state != "live" and os.path.basename(tp) not in ("init", "api.js")):
+                continue
+            self.add("artisan-launcher", HIGH if state == "live" else REVIEW, p,
+                     "a line runs `node %s`; %s %s; remove that line and keep the rest of the file%s" % (
+                         self.rel(tp), self.rel(tp), what, "" if state == "live" else " (check by hand)"),
+                     target=self.rel(tp))
 
     # -- rule 1: folder-open tasks ---------------------------------------------------------
     def check_tasks(self, p, workspace):

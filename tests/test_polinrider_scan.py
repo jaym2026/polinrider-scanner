@@ -365,6 +365,31 @@ class TestHiddenCode(Base):
         f = {x["path"]: x["severity"] for x in by_rule(self.t.scan(), "hidden-code")}
         self.assertEqual(f, {"src/util.js": ps.HIGH, "src/table.js": ps.REVIEW})
 
+    # 0.2.7: until then a newer build appended to App.js, server.js or a route came back "check by
+    # hand", because its opening was none of the known ones. Fragments, never a working payload.
+    def test_the_build_tag_is_the_implant_whatever_its_letters(self):
+        for i, tag in enumerate(("var z = '-8210-2';", "var bx = '-0029-2';", "var bx='-*265';", "let qk = \"-nVV\";")):
+            self.t.w("src/f%d.js" % i, "export default App;" + " " * 199 + tag + "function AJ(a){return a}" + "q" * 2100)
+        f = by_rule(self.t.scan(), "hidden-code")
+        self.assertEqual([x["severity"] for x in f], [ps.HIGH] * 4)
+
+    def test_a_long_block_of_code_counts_whatever_it_opens_with(self):
+        body = "(function(aQ$x,bR){" + "aQ$x[bR]+=1;" * 250 + "})(a,b)"
+        self.t.w("server.js", "app.listen(3000);" + " " * 199 + body)
+        self.t.w("karma.conf.js", "module.exports={};" + "\t" * 150 + "const aQ=(b)=>{" + "b+=1;" * 600 + "}")
+        f = {x["path"]: x["severity"] for x in by_rule(self.t.scan(), "hidden-code")}
+        self.assertEqual(f, {"server.js": ps.HIGH, "karma.conf.js": ps.HIGH})
+
+    def test_ordinary_long_runs_are_not_called_the_implant(self):
+        self.t.w("a.js", "const pad='" + " " * 300 + "';function f(){return 1}" + "q" * 3000)       # a blank string literal
+        self.t.w("b.js", "x" * 2100 + " " * 200 + "// see function above")                          # a far-right comment
+        self.t.w("c.js", "a();" + " " * 200 + "var label = 'x';" + "q" * 3000)                       # long, and no code in it
+        self.assertEqual({x["severity"] for x in self.t.scan().findings}, {ps.REVIEW})
+
+    def test_markers_are_read_in_php_files(self):
+        self.t.w("lib/x.php", "<?php\n$a = f('rmcej%o" "tb%');\n")
+        self.assertEqual([(x["path"], x["severity"]) for x in by_rule(self.t.scan(), "marker")], [("lib/x.php", ps.HIGH)])
+
     def test_markers_in_ordinary_code_files(self):
         for i, m in enumerate((C2, M2, RS, INZ, GB, "_$_1e" "42", "rmcej%o" "tb%")):
             self.t.w("src/f%d.js" % i, "var x=1;\n" + m + "\n")
@@ -380,6 +405,32 @@ class TestHiddenCode(Base):
         self.t.w("tailwind.config.js", implant_line("import{createRequire as __in" "zCR}from'module';"))
         f = by_rule(self.t.scan(), "hidden-code")[0]
         self.assertIn("__in" "zCR", f["detail"])
+
+
+# ---------------------------------------------------------------------------------------------
+# Laravel's `artisan`, read December 2026: one line added after the file's own code.
+ARTISAN = "#!/usr/bin/env php\n<?php\n$status = $app->handleCommand(new ArgvInput);\n"
+
+
+class TestArtisanLauncher20261215(Base):
+    def test_a_line_that_runs_a_planted_file(self):
+        self.t.w("backend/artisan", ARTISAN + "exec('node init');\n")
+        self.t.w("backend/init", implant_line(GI))
+        (f,) = by_rule(self.t.scan(), "artisan-launcher")
+        self.assertEqual((f["path"], f["severity"], f["target"]), ("backend/artisan", ps.HIGH, "backend/init"))
+        self.assertIn("keep the rest of the file", f["detail"])
+
+    def test_payload_gone_is_review(self):
+        self.t.w("artisan", ARTISAN + "shell_exec(\"node api.js\");\n")
+        self.assertEqual([f["severity"] for f in by_rule(self.t.scan(), "artisan-launcher")], [ps.REVIEW])
+
+    def test_ordinary_artisan_files_are_clean(self):
+        self.t.w("artisan", ARTISAN + "// exec('node init');\n# exec('node init');\nexec('node --version');\nexec('node build.js');\n")
+        self.t.w("init", implant_line(GI))
+        self.t.w("api/artisan", ARTISAN + "exec('node init');\n")
+        self.t.w("api/init", "console.log('my own setup');\n")
+        self.t.w("artisan.md", "exec('node init');")
+        self.assertEqual(by_rule(self.t.scan(), "artisan-launcher"), [])
 
 
 # ---------------------------------------------------------------------------------------------
