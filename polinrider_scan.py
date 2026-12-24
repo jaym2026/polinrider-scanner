@@ -30,7 +30,7 @@ import stat
 import subprocess
 import sys
 
-VERSION = "0.2.7"
+VERSION = "0.2.8"
 HIGH, REVIEW = "high", "review"
 SELF = os.path.realpath(os.path.abspath(__file__))
 try:
@@ -513,7 +513,11 @@ REMOTE_PIPE = re.compile(r"""\b(?:curl|wget|iwr|irm|Invoke-WebRequest|Invoke-Res
 
 # Rule 4: `node <file>` in an npm script. The delimiter after it is a lookahead, so in
 # `node a.js && node b.woff2 && next dev` both runs are read. Group 2 is what follows the file.
-LAUNCH = re.compile(r"""(?:^|&&|\|\||;|&)\s*(?:npx\s+)?node(?:\.exe)?\s+(?:--?[\w=.-]+\s+)*['"]?([^\s'"&|;<>()]+)['"]?\s*(?=(&&|;|&|\|\||$))""")
+# Each option before the file is one token that starts with `-` and ends at the next space, so
+# no stretch of text can be split into options in more than one way. The older form,
+# `--?[\w=.-]+`, could, and a crafted script line made it backtrack exponentially (CodeQL
+# py/redos, 2026-12-24); it also stopped at the `/` in `--require=./x.js`.
+LAUNCH = re.compile(r"""(?:^|&&|\|\||;|&)\s*(?:npx\s+)?node(?:\.exe)?\s+(?:-[^\s'"&|;<>()]*\s+)*['"]?([^\s'"&|;<>()]+)['"]?\s*(?=(&&|;|&|\|\||$))""")
 
 # Rule 5: .gitignore entries the operator's push scripts leave behind.
 GITIGNORE_NAMES = {"config.bat", "temp_auto_push.bat", "temp_interactive_push.bat", "branch_structure.json"}

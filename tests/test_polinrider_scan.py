@@ -460,6 +460,21 @@ class TestPackageJson(Base):
         f = by_rule(self.t.scan(), "npm-script-launcher")[0]
         self.assertEqual(f["severity"], ps.HIGH)
 
+    def test_options_before_the_file_are_skipped(self):
+        self.t.w("package.json", json.dumps({"scripts": {"dev": "node --max-old-space-size=4096 --require=./env.js init && vite"}}))
+        self.t.w("init", implant_line(GI))
+        f = by_rule(self.t.scan(), "npm-script-launcher")[0]
+        self.assertEqual(f["severity"], ps.HIGH)
+        self.assertEqual(f["target"], "init")
+
+    def test_crafted_script_line_does_not_stall(self):
+        # A run of dash tokens that never reaches a file took over a second at 20
+        # repeats with the old pattern, doubling with each one (CodeQL py/redos).
+        cmd = "node " + "-- -" * 40 + " <"
+        start = time.monotonic()
+        self.assertEqual(list(ps.LAUNCH.finditer(cmd)), [])
+        self.assertLess(time.monotonic() - start, 1.0)
+
     def test_clean_init_is_review(self):
         self.t.w("package.json", json.dumps({"scripts": {"dev": "node init && vite"}}))
         self.t.w("init", "console.log(1)\n")
