@@ -412,6 +412,41 @@ class TestHiddenCode(Base):
 ARTISAN = "#!/usr/bin/env php\n<?php\n$status = $app->handleCommand(new ArgvInput);\n"
 
 
+# The December 20 build's shape with made-up names and a meaningless hex string: it does nothing.
+PACKED = (b"(function(a$1,b_2){var c=d,e=a$1();while(!![]){try{var f=-parseFloat(c(0xae))/(parseInt(0x1)*-parseInt(0x17b1))+0x2;"
+          b"if(f===b_2)break;else e['push'](e['shift']());}catch(g){e['push'](e['shift']());}}}(h,0x1));var q=['" + b"0f1e" * 900 + b"'];")
+
+
+class TestPackedBuild20261226(Base):
+    """`init` with no whitespace run, marker or _0x name. 0.2.8 called it plain text, to review."""
+    ESM = b"import { createRequire } from 'module';\r\nconst require = createRequire(import.meta.url);\r\n"
+
+    def test_init_and_the_script_that_starts_it_are_high(self):
+        self.t.w("package.json", '{"scripts": {"start": "node init && nodemon app.js"}}')
+        self.t.w("init", PACKED.decode())
+        f = self.t.scan().findings
+        self.assertEqual(sorted((x["rule"], x["severity"]) for x in f), [("hidden-code", ps.HIGH), ("npm-script-launcher", ps.HIGH)])
+
+    def test_module_form_ordinary_files_and_other_launchers(self):
+        self.t.w("src/loader.js", (self.ESM + PACKED).decode())
+        self.t.w("vite.config.js", "export default {};\n" + PACKED.decode())
+        self.t.w("artisan", "#!/usr/bin/env php\n<?php\nexec('node init');\n")
+        self.t.w("init", PACKED.decode())
+        f = {(x["rule"], x["path"]): x["severity"] for x in self.t.scan().findings}
+        self.assertEqual(f, {("hidden-code", "src/loader.js"): ps.HIGH, ("hidden-code", "vite.config.js"): ps.HIGH,
+                             ("hidden-code", "init"): ps.HIGH, ("artisan-launcher", "artisan"): ps.HIGH})
+
+    def test_the_public_obfuscator_or_a_hex_blob_alone_is_not_it(self):
+        self.t.w("menu.js", PACKED.decode().replace("0f1e" * 900, "0f1e" * 20))
+        self.t.w("table.js", "module.exports = '" + "0f1e" * 9000 + "';")
+        self.assertEqual(self.t.scan().findings, [])
+
+    def test_crafted_input_reads_quickly(self):
+        t0 = time.time()
+        ps.packed_line(b"while(!![]){try{" * 40000 + b"'" + b"a" * 3000 + b"'" + b"'aaaaaaaa" * 40000)
+        self.assertLess(time.time() - t0, 5)
+
+
 class TestArtisanLauncher20261215(Base):
     def test_a_line_that_runs_a_planted_file(self):
         self.t.w("backend/artisan", ARTISAN + "exec('node init');\n")

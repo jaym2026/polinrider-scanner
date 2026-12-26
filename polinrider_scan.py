@@ -30,7 +30,7 @@ import stat
 import subprocess
 import sys
 
-VERSION = "0.2.8"
+VERSION = "0.2.9"
 HIGH, REVIEW = "high", "review"
 SELF = os.path.realpath(os.path.abspath(__file__))
 try:
@@ -668,6 +668,23 @@ PHP_NODE = re.compile(r"""\b(?:shell_exec|exec|system|passthru|popen|proc_open)\
 PHP_COMMENT = re.compile(r"/\*.*?\*/|^[ \t]*(?://|#(?!!|\[))[^\n]*", re.S | re.M)
 
 
+# The build seen from December 20, 2026: one packed file with no whitespace run, no marker and no
+# `_0x` name, its payload in quoted hex strings. Its names are random, so the shape is the rule: the
+# packer's loop that rotates its string table AND a hex string of 2,000 or more digits. The loop
+# alone belongs to a public obfuscator that ordinary projects use too.
+PACKED_LOOP = re.compile(
+    rb"""while\s*\((?:!!\[\]|true|!0)\)\s*\{\s*try\s*\{[^;]{40,8000};\s*if\s*\([\w$]+\s*===\s*[\w$]+\)\s*break;\s*else\s*\{?\s*"""
+    rb"""[\w$]+(?:\[['"]push['"]\]|\.push)\([\w$]+(?:\[['"]shift['"]\]|\.shift)\(\)\)""")
+PACKED_HEX = re.compile(rb"""(['"`])[0-9a-fA-F]{2000,}\1""")
+PACKED_WHAT = "packed code carrying its payload as a hex string, the campaign's December 2026 build"
+
+
+def packed_line(data):
+    """The line number of the packed build's loop, else None."""
+    m = PACKED_LOOP.search(data) if data and PACKED_HEX.search(data) else None
+    return data.count(b"\n", 0, m.start()) + 1 if m else None
+
+
 class Tail(tuple):
     """hidden_tail's (line number, whitespace run length, start of the code), and whether the code
     is the implant's."""
@@ -732,6 +749,8 @@ def classify(data, ext=""):
         return "text_marker", facts
     if OBFUSCATED.search(data[:200000]):
         return "text_obfuscated", facts
+    if packed_line(data):
+        return "text_packed", facts
     if not head.strip():
         return "text_after_blank_padding", facts
     if t:
@@ -750,11 +769,12 @@ CLASS_TEXT = {
     "whitespace_only": "only whitespace",
     "text_marker": "TEXT with campaign markers",
     "text_obfuscated": "TEXT, obfuscated JavaScript",
+    "text_packed": "TEXT, " + PACKED_WHAT,
     "text_after_blank_padding": "TEXT after a block of blank padding",
     "text_hidden_tail": "TEXT with code hidden after a long whitespace run",
     "text_plain": "plain text",
 }
-SUSPICIOUS = {"text_marker", "text_obfuscated", "text_after_blank_padding", "text_hidden_tail"}
+SUSPICIOUS = {"text_marker", "text_obfuscated", "text_packed", "text_after_blank_padding", "text_hidden_tail"}
 
 
 def describe(cls, facts):
@@ -1000,8 +1020,11 @@ class RepoScan:
         if t and t[0] == loader_line:
             t = None                    # the loader's own line, already reported
         m = markers_in(data)
-        if t or m:
+        pk = None if t else packed_line(data)
+        if t or m or pk:
             bits = []
+            if pk:
+                bits.append("line %d: %s" % (pk, PACKED_WHAT))
             if t:
                 bits.append("line %d is %s+ characters: %d spaces/tabs, then `%s`" % (
                     t[0], LONG_LINE, t[1], quote(t[2], 40)))
@@ -1089,6 +1112,9 @@ class RepoScan:
         if t and t.implant:
             self.add("hidden-code", HIGH, p, "line %d: %d spaces/tabs, then `%s`%s" % (
                 t[0], t[1], quote(t[2], 40), ("; markers: " + ", ".join(m)) if m else ""))
+        elif packed_line(data):
+            self.add("hidden-code", HIGH, p, "line %d: %s%s" % (
+                packed_line(data), PACKED_WHAT, ("; markers: " + ", ".join(m)) if m else ""))
         elif m:
             self.add("marker", HIGH, p, "campaign markers: " + ", ".join(m))
         elif t:
@@ -1127,7 +1153,7 @@ class RepoScan:
         if pad:
             return "live", "opens on %d spaces/tabs, then `%s`%s" % (
                 pad[0], quote(pad[1], 40), ("; markers: " + ", ".join(facts["markers"])) if facts.get("markers") else "")
-        if facts.get("tail") or facts.get("markers") or (ext == "" and cls == "text_obfuscated"):
+        if facts.get("tail") or facts.get("markers") or cls == "text_packed" or (ext == "" and cls == "text_obfuscated"):
             return "live", describe(cls, facts)
         return "plain", describe(cls, facts)
 
@@ -1724,8 +1750,9 @@ class MachineScan:
                     continue
                 m = NPM_CLI_MARKS.search(data)
                 t = hidden_tail(data, min_line=0)
-                if m or (t and EVIL_TAIL.search(t[2])):
-                    what = quote(m.group(0), 40) if m else "code after %d spaces" % t[1]
+                pk = packed_line(data)
+                if m or pk or (t and EVIL_TAIL.search(t[2])):
+                    what = quote(m.group(0), 40) if m else PACKED_WHAT if pk else "code after %d spaces" % t[1]
                     self.add("npm-trojaned", HIGH, f, "npm's own %s has the backdoor launcher appended (%s): every npm command restarts the backdoor; reinstall Node.js" % (
                         "lib/cli.js" if kind == "cli" else "bin/npm-cli.js", what))
 
